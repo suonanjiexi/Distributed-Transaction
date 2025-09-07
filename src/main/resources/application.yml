@@ -1,0 +1,31 @@
+# 应用配置
+spring:
+  application:
+    name: distributed-transaction-example
+  datasource:
+    url: jdbc:mysql://localhost:3306/dtx_example?useSSL=false&serverTimezone=UTC
+    username: root
+    password: root
+    driver-class-name: com.mysql.cj.jdbc.Driver
+
+# 分布式事务框架配置
+dtx:
+  enabled: true
+  timeout: 30000  # 默认事务超时时间（毫秒）
+  retry:
+    max-attempts: 3  # 最大重试次数
+    interval: 1000   # 重试间隔（毫秒）
+  async: false       # 是否异步执行
+  database:
+    type: mysql      # 数据库类型：mysql或postgresql
+    table-prefix: dtx_  # 事务表前缀
+    auto-create-table: true  # 自动创建事务表
+  transaction-log:
+    enabled: true    # 是否启用事务日志
+    cleanup-period: 86400000  # 清理周期（毫秒），默认1天
+
+# 日志配置
+logging:
+  level:
+    root: INFO
+    com.dtx: DEBUG
