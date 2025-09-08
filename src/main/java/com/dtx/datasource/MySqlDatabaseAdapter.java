@@ -258,6 +258,11 @@ public class MySqlDatabaseAdapter implements DatabaseAdapter {
     public boolean supportsXA() {
         return true; // MySQL支持XA事务
     }
+    
+    @Override
+    public boolean supportsSavepoints() {
+        return true; // MySQL支持保存点
+    }
 
     @Override
     public String getDatabaseType() {

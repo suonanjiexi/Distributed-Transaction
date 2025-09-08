@@ -236,4 +236,49 @@ public class TransactionContext implements Serializable {
             participantList.removeIf(p -> p.getParticipantId().equals(participantId));
         }
     }
+    
+    /**
+     * 获取事务ID
+     *
+     * @return 事务ID
+     */
+    public String getTransactionId() {
+        return transactionId;
+    }
+    
+    /**
+     * 设置事务状态
+     *
+     * @param status 事务状态
+     */
+    public void setStatus(TransactionStatus status) {
+        this.status = status;
+    }
+    
+    /**
+     * 获取事务状态
+     *
+     * @return 事务状态
+     */
+    public TransactionStatus getStatus() {
+        return status;
+    }
+    
+    /**
+     * 获取超时时间
+     *
+     * @return 超时时间
+     */
+    public long getTimeout() {
+        return timeout;
+    }
+    
+    /**
+     * 获取事务协议
+     *
+     * @return 事务协议
+     */
+    public TransactionProtocol getProtocol() {
+        return protocol;
+    }
 }

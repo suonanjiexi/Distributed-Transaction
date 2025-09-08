@@ -266,6 +266,11 @@ public class PostgreSqlDatabaseAdapter implements DatabaseAdapter {
     public boolean supportsXA() {
         return true; // PostgreSQL支持XA事务
     }
+    
+    @Override
+    public boolean supportsSavepoints() {
+        return true; // PostgreSQL支持保存点
+    }
 
     @Override
     public String getDatabaseType() {

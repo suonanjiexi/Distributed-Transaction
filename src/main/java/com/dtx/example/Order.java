@@ -16,6 +16,17 @@ import java.time.LocalDateTime;
 @NoArgsConstructor
 @AllArgsConstructor
 public class Order {
+    
+    /**
+     * 用于简单创建的构造函数
+     */
+    public Order(String orderId, String userId, BigDecimal amount) {
+        this.orderId = orderId;
+        this.userId = userId;
+        this.amount = amount;
+        this.status = OrderStatus.CREATED;
+        this.createTime = LocalDateTime.now();
+    }
 
     /**
      * 订单ID
