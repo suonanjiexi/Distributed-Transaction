@@ -3,7 +3,8 @@ package com.dtx.datasource;
 import com.dtx.core.TransactionContext;
 import com.dtx.core.TransactionStatus;
 import com.dtx.exception.DistributedTransactionException;
-import lombok.extern.slf4j.Slf4j;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import javax.sql.DataSource;
 import java.sql.*;
@@ -15,8 +16,9 @@ import java.util.Map;
 /**
  * PostgreSQL数据库适配器实现
  */
-@Slf4j
 public class PostgreSqlDatabaseAdapter implements DatabaseAdapter {
+
+    private static final Logger log = LoggerFactory.getLogger(PostgreSqlDatabaseAdapter.class);
 
     private DataSource dataSource;
     private final Map<String, Connection> transactionConnections = new HashMap<>();
@@ -53,9 +55,9 @@ public class PostgreSqlDatabaseAdapter implements DatabaseAdapter {
             log.error("Error getting connection for transaction: {}", transactionId, e);
             throw new DistributedTransactionException(
                     "Error getting database connection",
+                    e,
                     transactionId,
-                    "DB_CONNECTION_ERROR",
-                    e);
+                    "DB_CONNECTION_ERROR");
         }
     }
 
@@ -169,7 +171,7 @@ public class PostgreSqlDatabaseAdapter implements DatabaseAdapter {
             stmt.setString(2, context.getParentTransactionId());
             stmt.setString(3, context.getProtocol().name());
             stmt.setString(4, status.name());
-            stmt.setLong(5, context.getStartTime());
+            stmt.setLong(5, context.getStartTime().getTime());
             stmt.setLong(6, context.getTimeout());
             stmt.setLong(7, System.currentTimeMillis());
             
@@ -270,6 +272,11 @@ public class PostgreSqlDatabaseAdapter implements DatabaseAdapter {
     @Override
     public boolean supportsSavepoints() {
         return true; // PostgreSQL支持保存点
+    }
+
+    @Override
+    public boolean supportsDistributedTransactions() {
+        return true; // PostgreSQL支持分布式事务
     }
 
     @Override

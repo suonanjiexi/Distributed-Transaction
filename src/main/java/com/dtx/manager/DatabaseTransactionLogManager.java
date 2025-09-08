@@ -159,7 +159,7 @@ public class DatabaseTransactionLogManager implements TransactionLogManager {
             stmt.setString(3, context.getStatus().name());
             stmt.setTimestamp(4, new Timestamp(context.getStartTime().getTime()));
             stmt.setLong(5, context.getTimeout());
-            stmt.setString(6, serializeMap(context.getParticipants()));
+            stmt.setString(6, serializeParticipants(context.getParticipants()));
             stmt.setString(7, serializeMap(context.getAttributes()));
             
             stmt.executeUpdate();
@@ -368,15 +368,24 @@ public class DatabaseTransactionLogManager implements TransactionLogManager {
         String participantsStr = rs.getString("participants");
         String attributesStr = rs.getString("attributes");
         
-        TransactionContext context = TransactionContext.builder()
-                .transactionId(txId)
-                .protocol(TransactionProtocol.valueOf(protocolName))
-                .status(TransactionStatus.valueOf(statusName))
-                .startTime(new Date(startTime.getTime()))
-                .timeout(timeout)
-                .participants(deserializeMap(participantsStr))
-                .attributes(deserializeMap(attributesStr))
-                .build();
+        TransactionContext context = new TransactionContext();
+        context.setTransactionId(txId);
+        context.setProtocol(TransactionProtocol.valueOf(protocolName));
+        context.setStatus(TransactionStatus.valueOf(statusName));
+        context.setStartTime(new Date(startTime.getTime()));
+        context.setTimeout(timeout);
+        
+        // 设置基础的participants Map
+        Map<String, String> participantsMap = deserializeParticipantsMap(participantsStr);
+        for (Map.Entry<String, String> entry : participantsMap.entrySet()) {
+            context.addParticipant(entry.getKey(), entry.getValue());
+        }
+        
+        // 设置attributes
+        Map<String, Object> attrs = deserializeMap(attributesStr);
+        for (Map.Entry<String, Object> entry : attrs.entrySet()) {
+            context.setAttribute(entry.getKey(), entry.getValue());
+        }
         
         return context;
     }
@@ -429,6 +438,76 @@ public class DatabaseTransactionLogManager implements TransactionLogManager {
             }
         } catch (Exception e) {
             logger.warn("反序列化Map失败: {}", str, e);
+        }
+        
+        return map;
+    }
+
+    /**
+     * 序列化事务参与者列表为字符串
+     */
+    private String serializeParticipants(List<com.dtx.core.TransactionParticipant> participants) {
+        if (participants == null || participants.isEmpty()) {
+            return "[]";
+        }
+        
+        StringBuilder sb = new StringBuilder("[");
+        boolean first = true;
+        for (com.dtx.core.TransactionParticipant participant : participants) {
+            if (!first) {
+                sb.append(",");
+            }
+            sb.append("{\"id\":\"").append(participant.getParticipantId())
+              .append("\",\"resourceUrl\":\"").append(participant.getResourceUrl())
+              .append("\"}");
+            first = false;
+        }
+        sb.append("]");
+        return sb.toString();
+    }
+
+    /**
+     * 反序列化字符串为参与者Map（用于构建TransactionContext）
+     */
+    private Map<String, String> deserializeParticipantsMap(String str) {
+        Map<String, String> map = new java.util.HashMap<>();
+        if (str == null || str.trim().isEmpty() || "[]".equals(str.trim())) {
+            return map;
+        }
+        
+        try {
+            str = str.trim();
+            if (str.startsWith("[") && str.endsWith("]")) {
+                str = str.substring(1, str.length() - 1);
+                if (!str.trim().isEmpty()) {
+                    String[] items = str.split("(?<=}),(?={)");
+                    for (String item : items) {
+                        item = item.trim();
+                        if (item.startsWith("{") && item.endsWith("}")) {
+                            item = item.substring(1, item.length() - 1);
+                            String[] pairs = item.split(",");
+                            String id = null, resourceUrl = null;
+                            for (String pair : pairs) {
+                                String[] kv = pair.split(":");
+                                if (kv.length == 2) {
+                                    String key = kv[0].trim().replaceAll("\"", "");
+                                    String value = kv[1].trim().replaceAll("\"", "");
+                                    if ("id".equals(key)) {
+                                        id = value;
+                                    } else if ("resourceUrl".equals(key)) {
+                                        resourceUrl = value;
+                                    }
+                                }
+                            }
+                            if (id != null && resourceUrl != null) {
+                                map.put(id, resourceUrl);
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Exception e) {
+            logger.warn("反序列化参与者Map失败: {}", str, e);
         }
         
         return map;

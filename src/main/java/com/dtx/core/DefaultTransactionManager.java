@@ -366,6 +366,87 @@ public class DefaultTransactionManager implements TransactionManager {
         
         logger.info("分布式事务管理器已关闭");
     }
+    
+    @Override
+    public boolean isShutdown() {
+        return shutdown;
+    }
+    
+    @Override
+    public TransactionContext beginChildTransaction(String parentTransactionId, TransactionProtocol protocol, long timeout) throws TransactionException {
+        if (shutdown) {
+            throw new TransactionException("事务管理器已关闭");
+        }
+        
+        if (parentTransactionId == null) {
+            throw new TransactionException("父事务ID不能为空");
+        }
+        
+        TransactionContext parentContext = getTransaction(parentTransactionId);
+        if (parentContext == null) {
+            throw new TransactionException("父事务不存在: " + parentTransactionId);
+        }
+        
+        // 创建子事务上下文
+        TransactionContext childContext = TransactionContext.createChild(parentContext);
+        childContext.setProtocol(protocol);
+        childContext.setTimeout(timeout);
+        
+        String childTxId = childContext.getTransactionId();
+        
+        // 获取协调器
+        TransactionCoordinator coordinator = getCoordinator(protocol);
+        if (coordinator == null) {
+            throw new TransactionException("不支持的事务协议: " + protocol);
+        }
+        
+        try {
+            // 开始子事务
+            coordinator.begin(childContext);
+            
+            // 存储事务上下文
+            transactionContexts.put(childTxId, childContext);
+            
+            // 记录事务日志
+            logManager.logTransactionBegin(childContext);
+            
+            logger.info("子事务已开始 [{}] 父事务: [{}] 协议: {}", childTxId, parentTransactionId, protocol);
+            
+            return childContext;
+        } catch (Exception e) {
+            // 清理资源
+            cleanup(childTxId);
+            throw new TransactionException("开始子事务失败: " + e.getMessage(), e);
+        }
+    }
+    
+    @Override
+    public void commit(String transactionId) throws TransactionException {
+        if (transactionId == null) {
+            throw new TransactionException("事务ID不能为空");
+        }
+        
+        TransactionContext context = getTransaction(transactionId);
+        if (context == null) {
+            throw new TransactionException("事务不存在: " + transactionId);
+        }
+        
+        commit(context);
+    }
+    
+    @Override
+    public void rollback(String transactionId) throws TransactionException {
+        if (transactionId == null) {
+            throw new TransactionException("事务ID不能为空");
+        }
+        
+        TransactionContext context = getTransaction(transactionId);
+        if (context == null) {
+            throw new TransactionException("事务不存在: " + transactionId);
+        }
+        
+        rollback(context);
+    }
 
     /**
      * 获取事务协调器

@@ -3,9 +3,13 @@ package com.dtx.protocol.tcc;
 import com.dtx.core.TransactionContext;
 import com.dtx.core.TransactionParticipant;
 import com.dtx.core.TransactionStatus;
+import com.dtx.core.TransactionProtocol;
 import com.dtx.exception.DistributedTransactionException;
+import com.dtx.exception.TransactionException;
 import com.dtx.core.TransactionCoordinator;
 import lombok.extern.slf4j.Slf4j;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -17,8 +21,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /**
  * TCC模式协调器实现
  */
-@Slf4j
 public class TccCoordinator implements TransactionCoordinator {
+
+    private static final Logger log = LoggerFactory.getLogger(TccCoordinator.class);
 
     private final ExecutorService executorService;
 
@@ -31,6 +36,40 @@ public class TccCoordinator implements TransactionCoordinator {
     }
 
     @Override
+    public TransactionProtocol getProtocol() {
+        return TransactionProtocol.TCC;
+    }
+
+    @Override
+    public void begin(TransactionContext context) throws TransactionException {
+        context.setStatus(TransactionStatus.INIT);
+        log.info("TCC transaction started: {}", context.getTransactionId());
+    }
+
+    @Override
+    public boolean commit(TransactionContext context) throws TransactionException {
+        List<TransactionParticipant> participants = context.getParticipantList();
+        return commit(context, participants);
+    }
+
+    @Override
+    public boolean rollback(TransactionContext context) throws TransactionException {
+        List<TransactionParticipant> participants = context.getParticipantList();
+        return rollback(context, participants);
+    }
+
+    @Override
+    public void registerParticipant(TransactionContext context, TransactionParticipant participant) throws TransactionException {
+        context.addParticipant(participant.getParticipantId(), participant);
+        log.debug("Registered participant: {} for transaction: {}", participant.getParticipantId(), context.getTransactionId());
+    }
+
+    @Override
+    public void handleTimeout(TransactionContext context) throws TransactionException {
+        List<TransactionParticipant> participants = context.getParticipantList();
+        handleTimeout(context, participants);
+    }
+
     public boolean prepare(TransactionContext context, List<TransactionParticipant> participants) {
         if (participants == null || participants.isEmpty()) {
             log.warn("No participants found for transaction: {}", context.getTransactionId());
@@ -99,7 +138,6 @@ public class TccCoordinator implements TransactionCoordinator {
         }
     }
 
-    @Override
     public boolean commit(TransactionContext context, List<TransactionParticipant> participants) {
         if (participants == null || participants.isEmpty()) {
             log.warn("No participants found for transaction: {}", context.getTransactionId());
@@ -180,7 +218,6 @@ public class TccCoordinator implements TransactionCoordinator {
         }
     }
 
-    @Override
     public boolean rollback(TransactionContext context, List<TransactionParticipant> participants) {
         if (participants == null || participants.isEmpty()) {
             log.warn("No participants found for transaction: {}", context.getTransactionId());
@@ -250,7 +287,6 @@ public class TccCoordinator implements TransactionCoordinator {
         }
     }
 
-    @Override
     public boolean checkTransactionStatus(String transactionId, List<TransactionParticipant> participants) {
         if (participants == null || participants.isEmpty()) {
             return true;
@@ -273,7 +309,6 @@ public class TccCoordinator implements TransactionCoordinator {
         return true;
     }
 
-    @Override
     public void handleTimeout(TransactionContext context, List<TransactionParticipant> participants) {
         if (participants == null || participants.isEmpty()) {
             return;

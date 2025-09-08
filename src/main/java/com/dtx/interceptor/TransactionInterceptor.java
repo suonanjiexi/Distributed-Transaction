@@ -180,7 +180,7 @@ public class TransactionInterceptor implements MethodInterceptor {
         // 创建嵌套事务
         // 注意：这里简化实现，实际嵌套事务需要更复杂的实现
         String parentTxId = currentContext.getTransactionId();
-        TransactionContext nestedContext = transactionManager.begin(null, protocol, timeout);
+        TransactionContext nestedContext = transactionManager.begin(protocol, timeout);
         nestedContext.setParentTransactionId(parentTxId);
 
         try {
@@ -202,7 +202,7 @@ public class TransactionInterceptor implements MethodInterceptor {
     private Object executeWithNewTransaction(MethodInvocation invocation, TransactionProtocol protocol,
                                             long timeout, String transactionName) throws Throwable {
         // 创建新事务
-        TransactionContext context = transactionManager.begin(null, protocol, timeout);
+        TransactionContext context = transactionManager.begin(protocol, timeout);
         
         // 设置事务名称（如果有）
         if (transactionName != null && !transactionName.isEmpty()) {

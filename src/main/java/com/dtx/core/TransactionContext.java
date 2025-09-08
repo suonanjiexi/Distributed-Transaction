@@ -83,16 +83,16 @@ public class TransactionContext implements Serializable {
      */
     public static TransactionContext create(TransactionProtocol protocol, long timeout) {
         String txId = UUID.randomUUID().toString().replace("-", "");
-        return TransactionContext.builder()
-                .transactionId(txId)
-                .protocol(protocol)
-                .status(TransactionStatus.INIT)
-                .startTime(new Date())
-                .timeout(timeout)
-                .participants(new HashMap<>())
-                .participantList(new CopyOnWriteArrayList<>())
-                .attributes(new HashMap<>())
-                .build();
+        TransactionContext context = new TransactionContext();
+        context.transactionId = txId;
+        context.protocol = protocol;
+        context.status = TransactionStatus.INIT;
+        context.startTime = new Date();
+        context.timeout = timeout;
+        context.participants = new HashMap<>();
+        context.participantList = new CopyOnWriteArrayList<>();
+        context.attributes = new HashMap<>();
+        return context;
     }
 
     /**
@@ -103,17 +103,71 @@ public class TransactionContext implements Serializable {
      */
     public static TransactionContext createChild(TransactionContext parent) {
         String txId = UUID.randomUUID().toString().replace("-", "");
-        return TransactionContext.builder()
-                .transactionId(txId)
-                .parentId(parent.getTransactionId())
-                .protocol(parent.getProtocol())
-                .status(TransactionStatus.INIT)
-                .startTime(new Date())
-                .timeout(parent.getTimeout())
-                .participants(new HashMap<>())
-                .participantList(new CopyOnWriteArrayList<>())
-                .attributes(new HashMap<>())
-                .build();
+        TransactionContext context = new TransactionContext();
+        context.transactionId = txId;
+        context.parentId = parent.getTransactionId();
+        context.protocol = parent.getProtocol();
+        context.status = TransactionStatus.INIT;
+        context.startTime = new Date();
+        context.timeout = parent.getTimeout();
+        context.participants = new HashMap<>();
+        context.participantList = new CopyOnWriteArrayList<>();
+        context.attributes = new HashMap<>();
+        return context;
+    }
+
+    /**
+     * 获取事务ID
+     *
+     * @return 事务ID
+     */
+    public String getTransactionId() {
+        return transactionId;
+    }
+
+    /**
+     * 设置事务ID
+     *
+     * @param transactionId 事务ID
+     */
+    public void setTransactionId(String transactionId) {
+        this.transactionId = transactionId;
+    }
+
+    /**
+     * 设置事务状态
+     *
+     * @param status 事务状态
+     */
+    public void setStatus(TransactionStatus status) {
+        this.status = status;
+    }
+
+    /**
+     * 获取事务状态
+     *
+     * @return 事务状态
+     */
+    public TransactionStatus getStatus() {
+        return status;
+    }
+
+    /**
+     * 获取超时时间
+     *
+     * @return 超时时间
+     */
+    public long getTimeout() {
+        return timeout;
+    }
+
+    /**
+     * 获取事务协议
+     *
+     * @return 事务协议
+     */
+    public TransactionProtocol getProtocol() {
+        return protocol;
     }
 
     /**
@@ -200,85 +254,171 @@ public class TransactionContext implements Serializable {
             participantList.removeIf(p -> p.getParticipantId().equals(participantId));
         }
     }
-    
     /**
-     * 注册事务参与者
+     * 添加事务参与者
      *
-     * @param participant 事务参与者
+     * @param participantId 参与者ID
+     * @param participant   参与者对象
      */
-    public void registerParticipant(TransactionParticipant participant) {
+    public void addParticipant(String participantId, TransactionParticipant participant) {
+        if (participants == null) {
+            participants = new HashMap<>();
+        }
         if (participantList == null) {
             participantList = new CopyOnWriteArrayList<>();
         }
+        participants.put(participantId, participant.getResourceUrl());
         participantList.add(participant);
-        addParticipant(participant.getParticipantId(), participant.getResourceUrl());
     }
-    
+
     /**
      * 获取事务参与者列表
      *
      * @return 参与者列表
      */
-    public List<TransactionParticipant> getParticipants() {
+    public List<TransactionParticipant> getParticipantList() {
         return participantList != null ? participantList : new ArrayList<>();
     }
+
+    /**
+     * 获取父事务ID
+     *
+     * @return 父事务ID
+     */
+    public String getParentTransactionId() {
+        return parentId;
+    }
+
+    /**
+     * 获取开始时间
+     *
+     * @return 开始时间
+     */
+    public Date getStartTime() {
+        return startTime;
+    }
+
+    /**
+     * 设置开始时间
+     *
+     * @param startTime 开始时间
+     */
+    public void setStartTime(Date startTime) {
+        this.startTime = startTime;
+    }
+    /**
+     * 设置父事务ID
+     * 
+     * @param parentTransactionId 父事务ID
+     */
+    public void setParentTransactionId(String parentTransactionId) {
+        this.parentId = parentTransactionId;
+    }
+
+    /**
+     * 设置事务协议
+     *
+     * @param protocol 事务协议
+     */
+    public void setProtocol(TransactionProtocol protocol) {
+        this.protocol = protocol;
+    }
     
     /**
-     * 移除事务参与者
-     *
-     * @param participantId 参与者ID
+     * 设置超时时间
+     * 
+     * @param timeout 超时时间
      */
-    public void removeParticipant(String participantId) {
-        if (participants != null) {
-            participants.remove(participantId);
+    public void setTimeout(long timeout) {
+        this.timeout = timeout;
+    }
+
+    /**
+     * 设置只读标志
+     * 
+     * @param readOnly 是否只读
+     */
+    public void setReadOnly(boolean readOnly) {
+        setAttribute("readOnly", readOnly);
+    }
+    
+    /**
+     * 获取事务属性Map
+     *
+     * @return 事务属性Map
+     */
+    public Map<String, Object> getAttributes() {
+        return attributes != null ? attributes : new HashMap<>();
+    }
+    
+    /**
+     * 设置事务名称
+     *
+     * @param transactionName 事务名称
+     */
+    public void setTransactionName(String transactionName) {
+        setAttribute("transactionName", transactionName);
+    }
+    
+    /**
+     * 获取事务名称
+     *
+     * @return 事务名称
+     */
+    public String getTransactionName() {
+        Object name = getAttribute("transactionName");
+        return name != null ? name.toString() : null;
+    }
+    
+    /**
+     * 检查是否为只读事务
+     *
+     * @return true如果是只读事务
+     */
+    public boolean isReadOnly() {
+        Object readOnly = getAttribute("readOnly");
+        return readOnly instanceof Boolean && (Boolean) readOnly;
+    }
+    
+    /**
+     * 获取事务已执行时间（毫秒）
+     *
+     * @return 已执行时间
+     */
+    public long getElapsedTime() {
+        return System.currentTimeMillis() - startTime.getTime();
+    }
+    
+    /**
+     * 获取事务剩余时间（毫秒）
+     *
+     * @return 剩余时间，如果已超时则返回0
+     */
+    public long getRemainingTime() {
+        if (timeout <= 0) {
+            return Long.MAX_VALUE; // 无超时限制
         }
-        if (participantList != null) {
-            participantList.removeIf(p -> p.getParticipantId().equals(participantId));
-        }
+        long remaining = timeout - getElapsedTime();
+        return Math.max(0, remaining);
     }
     
     /**
-     * 获取事务ID
+     * 复制事务上下文（深拷贝）
      *
-     * @return 事务ID
+     * @return 新的事务上下文副本
      */
-    public String getTransactionId() {
-        return transactionId;
+    public TransactionContext copy() {
+        TransactionContext copy = new TransactionContext();
+        copy.transactionId = this.transactionId;
+        copy.parentId = this.parentId;
+        copy.protocol = this.protocol;
+        copy.status = this.status;
+        copy.startTime = new Date(this.startTime.getTime());
+        copy.timeout = this.timeout;
+        copy.participants = new HashMap<>(this.participants);
+        copy.participantList = new CopyOnWriteArrayList<>(this.participantList);
+        copy.attributes = new HashMap<>(this.attributes);
+        return copy;
     }
-    
-    /**
-     * 设置事务状态
-     *
-     * @param status 事务状态
-     */
-    public void setStatus(TransactionStatus status) {
-        this.status = status;
-    }
-    
-    /**
-     * 获取事务状态
-     *
-     * @return 事务状态
-     */
-    public TransactionStatus getStatus() {
-        return status;
-    }
-    
-    /**
-     * 获取超时时间
-     *
-     * @return 超时时间
-     */
-    public long getTimeout() {
-        return timeout;
-    }
-    
-    /**
-     * 获取事务协议
-     *
-     * @return 事务协议
-     */
-    public TransactionProtocol getProtocol() {
-        return protocol;
-    }
+
 }

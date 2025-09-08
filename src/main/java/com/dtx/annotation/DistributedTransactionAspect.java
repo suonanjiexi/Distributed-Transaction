@@ -65,13 +65,12 @@ public class DistributedTransactionAspect {
         boolean readOnly = annotation.readOnly();
 
         // 开始事务
-        String transactionId = transactionManager.begin(protocol, transactionName);
+        TransactionContext context = transactionManager.begin(protocol, timeout);
+        String transactionId = context.getTransactionId();
         logger.debug("Started distributed transaction: {} with protocol: {}", transactionId, protocol);
 
         // 设置事务上下文属性
-        TransactionContext context = transactionManager.getTransactionContext(transactionId);
         if (context != null) {
-            context.setTimeout(timeout);
             context.setReadOnly(readOnly);
         }
 
@@ -85,13 +84,9 @@ public class DistributedTransactionAspect {
             // 如果是只读事务，不需要提交
             if (!readOnly) {
                 // 提交事务
-                committed = transactionManager.commit(transactionId);
-                if (committed) {
-                    logger.debug("Committed distributed transaction: {}", transactionId);
-                } else {
-                    logger.error("Failed to commit distributed transaction: {}", transactionId);
-                    throw new RuntimeException("Failed to commit distributed transaction: " + transactionId);
-                }
+                transactionManager.commit(transactionId);
+                committed = true;
+                logger.debug("Committed distributed transaction: {}", transactionId);
             }
 
             return result;

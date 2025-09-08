@@ -7,7 +7,8 @@ import com.dtx.core.TransactionProtocol;
 import com.dtx.exception.DistributedTransactionException;
 import com.dtx.core.TransactionManager;
 import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.aspectj.lang.ProceedingJoinPoint;
 import org.aspectj.lang.annotation.Around;
 import org.aspectj.lang.annotation.Aspect;
@@ -27,8 +28,9 @@ import java.util.Set;
 @Component
 @Order(0) // 确保在Spring事务之前执行
 @RequiredArgsConstructor
-@Slf4j
 public class DistributedTransactionAspect {
+
+    private static final Logger log = LoggerFactory.getLogger(DistributedTransactionAspect.class);
 
     private final TransactionManager transactionManager;
     private final DistributedTransactionProperties properties;
@@ -77,7 +79,7 @@ public class DistributedTransactionAspect {
                         isNewTransaction = true;
                     } else {
                         // 使用现有事务
-                        context = transactionManager.getTransactionContext(currentTransactionId);
+                        context = transactionManager.getTransaction(currentTransactionId);
                     }
                     break;
                     
@@ -94,7 +96,7 @@ public class DistributedTransactionAspect {
                 case SUPPORTS:
                     if (currentTransactionId != null) {
                         // 如果有事务，使用现有事务
-                        context = transactionManager.getTransactionContext(currentTransactionId);
+                        context = transactionManager.getTransaction(currentTransactionId);
                     }
                     // 如果没有事务，不创建事务
                     break;
@@ -111,7 +113,7 @@ public class DistributedTransactionAspect {
                                 null,
                                 "NO_TRANSACTION");
                     }
-                    context = transactionManager.getTransactionContext(currentTransactionId);
+                    context = transactionManager.getTransaction(currentTransactionId);
                     break;
                     
                 case NEVER:
@@ -177,9 +179,9 @@ public class DistributedTransactionAspect {
             log.error("Error committing transaction: {}", transactionId, e);
             throw new DistributedTransactionException(
                     "Error committing transaction",
+                    e,
                     transactionId,
-                    "COMMIT_ERROR",
-                    e);
+                    "COMMIT_ERROR");
         }
     }
     
@@ -194,9 +196,9 @@ public class DistributedTransactionAspect {
             log.error("Error rolling back transaction: {}", transactionId, e);
             throw new DistributedTransactionException(
                     "Error rolling back transaction",
+                    e,
                     transactionId,
-                    "ROLLBACK_ERROR",
-                    e);
+                    "ROLLBACK_ERROR");
         }
     }
     

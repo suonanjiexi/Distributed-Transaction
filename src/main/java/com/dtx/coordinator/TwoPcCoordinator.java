@@ -10,8 +10,6 @@ import com.dtx.exception.TransactionException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.util.concurrent.TimeUnit;
-
 /**
  * 两阶段提交协议协调器实现
  * 实现两阶段提交（2PC）协议的事务协调逻辑

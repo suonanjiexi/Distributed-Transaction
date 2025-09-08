@@ -1,15 +1,17 @@
 package com.dtx.datasource;
 
 import com.dtx.spring.DistributedTransactionProperties;
-import lombok.extern.slf4j.Slf4j;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import javax.sql.DataSource;
 
 /**
  * 数据库适配器工厂，用于创建适当的数据库适配器
  */
-@Slf4j
 public class DatabaseAdapterFactory {
+
+    private static final Logger log = LoggerFactory.getLogger(DatabaseAdapterFactory.class);
 
     /**
      * 创建数据库适配器
@@ -53,6 +55,19 @@ public class DatabaseAdapterFactory {
         }
         
         log.info("Created database adapter for type: {}", adapter.getDatabaseType());
+        return adapter;
+    }
+    
+    /**
+     * 使用默认配置创建数据库适配器
+     * @param dataSource 数据源
+     * @return 数据库适配器
+     */
+    public static DatabaseAdapter getAdapter(DataSource dataSource) {
+        // 默认使用MySQL适配器
+        MySqlDatabaseAdapter adapter = new MySqlDatabaseAdapter();
+        adapter.setTablePrefix("dtx_");
+        adapter.init(dataSource);
         return adapter;
     }
 }

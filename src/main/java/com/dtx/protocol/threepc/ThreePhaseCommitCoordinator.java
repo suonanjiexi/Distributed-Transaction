@@ -3,9 +3,13 @@ package com.dtx.protocol.threepc;
 import com.dtx.core.TransactionContext;
 import com.dtx.core.TransactionParticipant;
 import com.dtx.core.TransactionStatus;
+import com.dtx.core.TransactionProtocol;
 import com.dtx.exception.DistributedTransactionException;
+import com.dtx.exception.TransactionException;
 import com.dtx.core.TransactionCoordinator;
 import lombok.extern.slf4j.Slf4j;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -17,8 +21,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /**
  * 三阶段提交协议协调器实现
  */
-@Slf4j
 public class ThreePhaseCommitCoordinator implements TransactionCoordinator {
+
+    private static final Logger log = LoggerFactory.getLogger(ThreePhaseCommitCoordinator.class);
 
     private final ExecutorService executorService;
 
@@ -31,6 +36,77 @@ public class ThreePhaseCommitCoordinator implements TransactionCoordinator {
     }
 
     @Override
+    public TransactionProtocol getProtocol() {
+        return TransactionProtocol.THREE_PHASE_COMMIT;
+    }
+
+    @Override
+    public void begin(TransactionContext context) throws TransactionException {
+        if (context == null) {
+            throw new TransactionException("Transaction context cannot be null");
+        }
+        context.setStatus(TransactionStatus.INIT);
+        log.info("3PC transaction started: {}", context.getTransactionId());
+    }
+
+    @Override
+    public boolean commit(TransactionContext context) throws TransactionException {
+        if (context == null) {
+            throw new TransactionException("Transaction context cannot be null");
+        }
+        List<TransactionParticipant> participants = context.getParticipantList();
+        
+        // 阶段1：CanCommit阶段
+        boolean canCommitResult = prepare(context, participants);
+        if (!canCommitResult) {
+            log.warn("3PC CanCommit phase failed for transaction: {}, rolling back", context.getTransactionId());
+            return rollback(context, participants);
+        }
+        
+        // 阶段2：PreCommit阶段
+        boolean preCommitResult = preCommit(context, participants);
+        if (!preCommitResult) {
+            log.warn("3PC PreCommit phase failed for transaction: {}, rolling back", context.getTransactionId());
+            return rollback(context, participants);
+        }
+        
+        // 阶段3：DoCommit阶段
+        return doCommit(context, participants);
+    }
+
+    @Override
+    public boolean rollback(TransactionContext context) throws TransactionException {
+        if (context == null) {
+            throw new TransactionException("Transaction context cannot be null");
+        }
+        List<TransactionParticipant> participants = context.getParticipantList();
+        return rollback(context, participants);
+    }
+
+    @Override
+    public void registerParticipant(TransactionContext context, TransactionParticipant participant) throws TransactionException {
+        if (context == null) {
+            throw new TransactionException("Transaction context cannot be null");
+        }
+        if (participant == null) {
+            throw new TransactionException("Participant cannot be null");
+        }
+        context.addParticipant(participant.getParticipantId(), participant);
+        log.debug("Registered participant: {} for transaction: {}", participant.getParticipantId(), context.getTransactionId());
+    }
+
+    @Override
+    public void handleTimeout(TransactionContext context) throws TransactionException {
+        if (context == null) {
+            throw new TransactionException("Transaction context cannot be null");
+        }
+        List<TransactionParticipant> participants = context.getParticipantList();
+        handleTimeoutInternal(context, participants);
+    }
+
+    /**
+     * CanCommit阶段 - 询问所有参与者是否可以提交
+     */
     public boolean prepare(TransactionContext context, List<TransactionParticipant> participants) {
         if (participants == null || participants.isEmpty()) {
             log.warn("No participants found for transaction: {}", context.getTransactionId());
@@ -88,7 +164,9 @@ public class ThreePhaseCommitCoordinator implements TransactionCoordinator {
         }
     }
 
-    @Override
+    /**
+     * PreCommit阶段 - 通知所有参与者准备提交
+     */
     public boolean preCommit(TransactionContext context, List<TransactionParticipant> participants) {
         if (participants == null || participants.isEmpty()) {
             log.warn("No participants found for transaction: {}", context.getTransactionId());
@@ -156,8 +234,10 @@ public class ThreePhaseCommitCoordinator implements TransactionCoordinator {
         }
     }
 
-    @Override
-    public boolean commit(TransactionContext context, List<TransactionParticipant> participants) {
+    /**
+     * DoCommit阶段 - 通知所有参与者正式提交
+     */
+    public boolean doCommit(TransactionContext context, List<TransactionParticipant> participants) {
         if (participants == null || participants.isEmpty()) {
             log.warn("No participants found for transaction: {}", context.getTransactionId());
             return true;
@@ -227,7 +307,9 @@ public class ThreePhaseCommitCoordinator implements TransactionCoordinator {
         }
     }
 
-    @Override
+    /**
+     * 回滚阶段 - 通知所有参与者回滚事务
+     */
     public boolean rollback(TransactionContext context, List<TransactionParticipant> participants) {
         if (participants == null || participants.isEmpty()) {
             log.warn("No participants found for transaction: {}", context.getTransactionId());
@@ -287,7 +369,9 @@ public class ThreePhaseCommitCoordinator implements TransactionCoordinator {
         }
     }
 
-    @Override
+    /**
+     * 检查事务状态
+     */
     public boolean checkTransactionStatus(String transactionId, List<TransactionParticipant> participants) {
         if (participants == null || participants.isEmpty()) {
             return true;
@@ -310,8 +394,10 @@ public class ThreePhaseCommitCoordinator implements TransactionCoordinator {
         return true;
     }
 
-    @Override
-    public void handleTimeout(TransactionContext context, List<TransactionParticipant> participants) {
+    /**
+     * 内部超时处理方法
+     */
+    private void handleTimeoutInternal(TransactionContext context, List<TransactionParticipant> participants) {
         if (participants == null || participants.isEmpty()) {
             return;
         }
@@ -334,7 +420,7 @@ public class ThreePhaseCommitCoordinator implements TransactionCoordinator {
             case COMMITTING:
                 // 如果在PreCommit或DoCommit阶段超时，尝试完成提交
                 // 在3PC中，一旦进入PreCommit阶段，默认提交
-                commit(context, participants);
+                doCommit(context, participants);
                 break;
             case ROLLING_BACK:
                 // 如果在回滚阶段超时，继续尝试回滚

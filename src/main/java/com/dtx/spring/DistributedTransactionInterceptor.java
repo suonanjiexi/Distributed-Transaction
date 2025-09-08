@@ -3,11 +3,13 @@ package com.dtx.spring;
 import com.dtx.annotation.TccTransaction;
 import com.dtx.core.TransactionContext;
 import com.dtx.core.TransactionProtocol;
+import com.dtx.core.TransactionParticipant;
 import com.dtx.exception.DistributedTransactionException;
 import com.dtx.core.TransactionManager;
-import com.dtx.protocol.tcc.TccParticipant;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.aopalliance.intercept.MethodInterceptor;
 import org.aopalliance.intercept.MethodInvocation;
 import org.springframework.aop.framework.AopProxyUtils;
@@ -18,11 +20,19 @@ import java.lang.reflect.Method;
 /**
  * 分布式事务拦截器，主要用于处理TCC事务
  */
-@Slf4j
-@RequiredArgsConstructor
 public class DistributedTransactionInterceptor implements MethodInterceptor {
 
+    private static final Logger log = LoggerFactory.getLogger(DistributedTransactionInterceptor.class);
+
     private final TransactionManager transactionManager;
+    
+    /**
+     * 构造函数
+     * @param transactionManager 事务管理器
+     */
+    public DistributedTransactionInterceptor(TransactionManager transactionManager) {
+        this.transactionManager = transactionManager;
+    }
 
     @Override
     public Object invoke(MethodInvocation invocation) throws Throwable {
@@ -34,21 +44,20 @@ public class DistributedTransactionInterceptor implements MethodInterceptor {
             return invocation.proceed();
         }
         
-        // 获取当前事务ID
-        String currentTransactionId = transactionManager.getCurrentTransactionId();
-        if (currentTransactionId == null) {
+        // 获取当前事务
+        TransactionContext currentTransaction = transactionManager.getCurrentTransaction();
+        if (currentTransaction == null) {
             log.warn("No active transaction found for TCC method: {}", method.getName());
             return invocation.proceed();
         }
         
-        // 获取事务上下文
-        TransactionContext context = transactionManager.getTransactionContext(currentTransactionId);
+        String currentTransactionId = currentTransaction.getTransactionId();
         
         // 创建TCC参与者
         TccParticipantImpl participant = createTccParticipant(invocation, tccAnnotation);
         
         // 注册参与者
-        transactionManager.registerParticipant(currentTransactionId, participant);
+        transactionManager.registerParticipant(currentTransaction, participant);
         
         // 执行Try方法
         return invocation.proceed();
@@ -122,7 +131,7 @@ public class DistributedTransactionInterceptor implements MethodInterceptor {
      * TCC参与者实现
      */
     @Slf4j
-    private static class TccParticipantImpl implements TccParticipant {
+    private static class TccParticipantImpl implements TransactionParticipant {
         
         private final String participantId;
         private final Object target;
@@ -157,13 +166,13 @@ public class DistributedTransactionInterceptor implements MethodInterceptor {
         }
         
         @Override
-        public boolean tryPhase(TransactionContext context) {
+        public boolean prepare(TransactionContext context) {
             // Try阶段已经在拦截器中执行，这里返回true
             return true;
         }
         
         @Override
-        public boolean confirmPhase(TransactionContext context) {
+        public boolean commit(TransactionContext context) {
             log.debug("Executing confirm phase for participant: {}, transaction: {}", 
                     participantId, context.getTransactionId());
             
@@ -190,7 +199,7 @@ public class DistributedTransactionInterceptor implements MethodInterceptor {
         }
         
         @Override
-        public boolean cancelPhase(TransactionContext context) {
+        public boolean rollback(TransactionContext context) {
             log.debug("Executing cancel phase for participant: {}, transaction: {}", 
                     participantId, context.getTransactionId());
             

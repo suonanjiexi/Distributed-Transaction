@@ -60,6 +60,27 @@ public class DistributedTransactionProperties {
      */
     private DatabaseAdapterProperties database = new DatabaseAdapterProperties();
 
+    // Getter methods
+    public boolean isEnabled() {
+        return enabled;
+    }
+
+    public long getDefaultTimeout() {
+        return defaultTimeout;
+    }
+
+    public long getTimeoutCheckInterval() {
+        return timeoutCheckInterval;
+    }
+
+    public long getRecoveryInterval() {
+        return recoveryInterval;
+    }
+
+    public DatabaseAdapterProperties getDatabase() {
+        return database;
+    }
+
     /**
      * 数据库适配器配置属性
      */
@@ -84,5 +105,22 @@ public class DistributedTransactionProperties {
          * 事务表名前缀
          */
         private String tablePrefix = "dtx_";
+        
+        // Getter methods
+        public String getType() {
+            return type;
+        }
+        
+        public String getTablePrefix() {
+            return tablePrefix;
+        }
+        
+        public boolean isAutoCreateTable() {
+            return autoCreateTable;
+        }
+        
+        public boolean isEnableXa() {
+            return enableXa;
+        }
     }
 }

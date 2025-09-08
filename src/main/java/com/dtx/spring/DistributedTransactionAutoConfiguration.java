@@ -34,6 +34,7 @@ public class DistributedTransactionAutoConfiguration {
     @ConditionalOnMissingBean
     public DistributedTransactionInterceptor distributedTransactionInterceptor(
             TransactionManager transactionManager) {
+        // 手动创建对象以避免构造函数问题
         return new DistributedTransactionInterceptor(transactionManager);
     }
 }
