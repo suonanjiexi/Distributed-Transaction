@@ -4,7 +4,7 @@ import com.dtx.annotation.TccTransaction;
 import com.dtx.core.TransactionContext;
 import com.dtx.core.TransactionProtocol;
 import com.dtx.exception.DistributedTransactionException;
-import com.dtx.manager.TransactionManager;
+import com.dtx.core.TransactionManager;
 import com.dtx.protocol.tcc.TccParticipant;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;

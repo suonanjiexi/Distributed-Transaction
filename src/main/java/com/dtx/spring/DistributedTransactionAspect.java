@@ -5,7 +5,7 @@ import com.dtx.annotation.Propagation;
 import com.dtx.core.TransactionContext;
 import com.dtx.core.TransactionProtocol;
 import com.dtx.exception.DistributedTransactionException;
-import com.dtx.manager.TransactionManager;
+import com.dtx.core.TransactionManager;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.aspectj.lang.ProceedingJoinPoint;

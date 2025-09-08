@@ -60,6 +60,21 @@ public enum TransactionStatus {
     ROLLED_BACK,
     
     /**
+     * 事务准备失败
+     */
+    PREPARE_FAILED,
+    
+    /**
+     * 事务提交失败
+     */
+    COMMIT_FAILED,
+    
+    /**
+     * 事务回滚失败
+     */
+    ROLLBACK_FAILED,
+    
+    /**
      * 事务超时
      */
     TIMEOUT,

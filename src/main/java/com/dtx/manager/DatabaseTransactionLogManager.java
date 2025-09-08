@@ -4,285 +4,442 @@ import com.dtx.core.TransactionContext;
 import com.dtx.core.TransactionProtocol;
 import com.dtx.core.TransactionStatus;
 import com.dtx.datasource.DatabaseAdapter;
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import com.dtx.datasource.DatabaseAdapterFactory;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.stereotype.Component;
 
-import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
-import java.sql.SQLException;
-import java.sql.Timestamp;
+import javax.sql.DataSource;
+import java.sql.*;
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.Date;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 
 /**
- * 基于数据库的事务日志管理器实现
+ * 数据库事务日志管理器实现
+ * 使用数据库持久化事务日志，支持事务恢复
  */
-@Component
 public class DatabaseTransactionLogManager implements TransactionLogManager {
-
+    
     private static final Logger logger = LoggerFactory.getLogger(DatabaseTransactionLogManager.class);
-
-    @Autowired
+    
+    /**
+     * 数据库适配器
+     */
     private DatabaseAdapter databaseAdapter;
+    
+    /**
+     * 数据源
+     */
+    private DataSource dataSource;
+    
+    /**
+     * 内存缓存，提高性能
+     */
+    private final Map<String, TransactionContext> memoryCache = new ConcurrentHashMap<>();
+    
+    /**
+     * 是否已初始化
+     */
+    private volatile boolean initialized = false;
+    
+    // SQL语句
+    private static final String CREATE_TABLE_SQL = 
+        "CREATE TABLE IF NOT EXISTS dtx_transaction_log (" +
+        "  transaction_id VARCHAR(64) PRIMARY KEY," +
+        "  protocol VARCHAR(20) NOT NULL," +
+        "  status VARCHAR(20) NOT NULL," +
+        "  start_time TIMESTAMP NOT NULL," +
+        "  timeout_ms BIGINT NOT NULL," +
+        "  participants TEXT," +
+        "  attributes TEXT," +
+        "  create_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP," +
+        "  update_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP" +
+        ")";
+    
+    private static final String INSERT_SQL = 
+        "INSERT INTO dtx_transaction_log (transaction_id, protocol, status, start_time, timeout_ms, participants, attributes) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?)";
+    
+    private static final String UPDATE_STATUS_SQL = 
+        "UPDATE dtx_transaction_log SET status = ?, update_time = CURRENT_TIMESTAMP WHERE transaction_id = ?";
+    
+    private static final String SELECT_BY_ID_SQL = 
+        "SELECT * FROM dtx_transaction_log WHERE transaction_id = ?";
+    
+    private static final String SELECT_INCOMPLETE_SQL = 
+        "SELECT * FROM dtx_transaction_log WHERE status NOT IN ('COMMITTED', 'ROLLED_BACK')";
+    
+    private static final String DELETE_SQL = 
+        "DELETE FROM dtx_transaction_log WHERE transaction_id = ?";
+    
+    private static final String CLEANUP_SQL = 
+        "DELETE FROM dtx_transaction_log WHERE status IN ('COMMITTED', 'ROLLED_BACK') AND update_time < ?";
+    
+    /**
+     * 默认构造函数
+     */
+    public DatabaseTransactionLogManager() {
+        // 延迟初始化，等待数据源配置
+    }
+    
+    /**
+     * 构造函数
+     * 
+     * @param dataSource 数据源
+     */
+    public DatabaseTransactionLogManager(DataSource dataSource) {
+        this.dataSource = dataSource;
+        initialize();
+    }
+    
+    /**
+     * 初始化日志管理器
+     */
+    private synchronized void initialize() {
+        if (initialized) {
+            return;
+        }
+        
+        try {
+            if (dataSource == null) {
+                logger.warn("数据源未配置，使用内存模式");
+                initialized = true;
+                return;
+            }
+            
+            // 获取数据库适配器
+            this.databaseAdapter = DatabaseAdapterFactory.getAdapter(dataSource);
+            
+            // 创建表
+            createTableIfNotExists();
+            
+            initialized = true;
+            logger.info("数据库事务日志管理器初始化完成");
+        } catch (Exception e) {
+            logger.error("初始化数据库事务日志管理器失败", e);
+            // 降级到内存模式
+            this.dataSource = null;
+            this.databaseAdapter = null;
+            initialized = true;
+        }
+    }
 
-    private final ObjectMapper objectMapper = new ObjectMapper();
+    /**
+     * 创建表
+     */
+    private void createTableIfNotExists() throws SQLException {
+        try (Connection conn = dataSource.getConnection();
+             Statement stmt = conn.createStatement()) {
+            stmt.execute(CREATE_TABLE_SQL);
+            logger.debug("事务日志表检查完成");
+        }
+    }
 
     @Override
-    public boolean logTransactionBegin(TransactionContext context) {
-        if (context == null) {
-            return false;
+    public void logTransactionBegin(TransactionContext context) {
+        ensureInitialized();
+        
+        // 更新内存缓存
+        memoryCache.put(context.getTransactionId(), context);
+        
+        if (dataSource == null) {
+            return; // 仅内存模式
         }
-
-        try (Connection conn = databaseAdapter.getConnection();
-             PreparedStatement stmt = conn.prepareStatement(
-                     "INSERT INTO " + databaseAdapter.getTablePrefix() + "transaction_log " +
-                     "(transaction_id, name, protocol, status, start_time, timeout, read_only, participants, attributes) " +
-                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
-
+        
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement stmt = conn.prepareStatement(INSERT_SQL)) {
+            
             stmt.setString(1, context.getTransactionId());
-            stmt.setString(2, context.getName());
-            stmt.setString(3, context.getProtocol().name());
-            stmt.setString(4, context.getStatus().name());
-            stmt.setTimestamp(5, new Timestamp(context.getStartTime()));
-            stmt.setLong(6, context.getTimeout());
-            stmt.setBoolean(7, context.isReadOnly());
-            stmt.setString(8, serializeParticipants(context.getParticipants()));
-            stmt.setString(9, serializeAttributes(context.getAttributes()));
-
-            int rows = stmt.executeUpdate();
-            return rows > 0;
-
+            stmt.setString(2, context.getProtocol().name());
+            stmt.setString(3, context.getStatus().name());
+            stmt.setTimestamp(4, new Timestamp(context.getStartTime().getTime()));
+            stmt.setLong(5, context.getTimeout());
+            stmt.setString(6, serializeMap(context.getParticipants()));
+            stmt.setString(7, serializeMap(context.getAttributes()));
+            
+            stmt.executeUpdate();
+            logger.debug("事务开始日志已记录: {}", context.getTransactionId());
         } catch (SQLException e) {
-            logger.error("Error logging transaction begin: {}", context.getTransactionId(), e);
-            return false;
+            logger.error("记录事务开始日志失败: {}", context.getTransactionId(), e);
         }
     }
 
     @Override
-    public boolean logTransactionStatusChange(TransactionContext context) {
-        if (context == null) {
-            return false;
+    public void logTransactionPrepare(TransactionContext context) {
+        logTransactionStatusChange(context.getTransactionId(), 
+                context.getStatus(), TransactionStatus.PREPARED);
+    }
+
+    @Override
+    public void logTransactionCommit(TransactionContext context) {
+        logTransactionStatusChange(context.getTransactionId(), 
+                context.getStatus(), TransactionStatus.COMMITTED);
+        
+        // 从内存缓存中移除
+        memoryCache.remove(context.getTransactionId());
+    }
+
+    @Override
+    public void logTransactionRollback(TransactionContext context) {
+        logTransactionStatusChange(context.getTransactionId(), 
+                context.getStatus(), TransactionStatus.ROLLED_BACK);
+        
+        // 从内存缓存中移除
+        memoryCache.remove(context.getTransactionId());
+    }
+
+    @Override
+    public void logTransactionStatusChange(String transactionId, 
+                                         TransactionStatus oldStatus, 
+                                         TransactionStatus newStatus) {
+        ensureInitialized();
+        
+        // 更新内存缓存
+        TransactionContext context = memoryCache.get(transactionId);
+        if (context != null) {
+            context.setStatus(newStatus);
         }
-
-        try (Connection conn = databaseAdapter.getConnection();
-             PreparedStatement stmt = conn.prepareStatement(
-                     "UPDATE " + databaseAdapter.getTablePrefix() + "transaction_log " +
-                     "SET status = ?, participants = ?, attributes = ? " +
-                     "WHERE transaction_id = ?")) {
-
-            stmt.setString(1, context.getStatus().name());
-            stmt.setString(2, serializeParticipants(context.getParticipants()));
-            stmt.setString(3, serializeAttributes(context.getAttributes()));
-            stmt.setString(4, context.getTransactionId());
-
-            int rows = stmt.executeUpdate();
-            return rows > 0;
-
+        
+        if (dataSource == null) {
+            return; // 仅内存模式
+        }
+        
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement stmt = conn.prepareStatement(UPDATE_STATUS_SQL)) {
+            
+            stmt.setString(1, newStatus.name());
+            stmt.setString(2, transactionId);
+            
+            stmt.executeUpdate();
+            logger.debug("事务状态已更新: {} {} -> {}", transactionId, oldStatus, newStatus);
         } catch (SQLException e) {
-            logger.error("Error logging transaction status change: {}", context.getTransactionId(), e);
-            return false;
+            logger.error("更新事务状态失败: {}", transactionId, e);
         }
     }
 
     @Override
-    public boolean logTransactionEnd(TransactionContext context) {
-        if (context == null) {
-            return false;
+    public List<TransactionContext> getIncompleteTransactions() {
+        ensureInitialized();
+        
+        List<TransactionContext> incompleteTransactions = new ArrayList<>();
+        
+        // 从内存缓存获取
+        for (TransactionContext context : memoryCache.values()) {
+            if (!isCompleteStatus(context.getStatus())) {
+                incompleteTransactions.add(context);
+            }
         }
-
-        try (Connection conn = databaseAdapter.getConnection();
-             PreparedStatement stmt = conn.prepareStatement(
-                     "UPDATE " + databaseAdapter.getTablePrefix() + "transaction_log " +
-                     "SET status = ?, end_time = ?, participants = ?, attributes = ? " +
-                     "WHERE transaction_id = ?")) {
-
-            stmt.setString(1, context.getStatus().name());
-            stmt.setTimestamp(2, new Timestamp(System.currentTimeMillis()));
-            stmt.setString(3, serializeParticipants(context.getParticipants()));
-            stmt.setString(4, serializeAttributes(context.getAttributes()));
-            stmt.setString(5, context.getTransactionId());
-
-            int rows = stmt.executeUpdate();
-            return rows > 0;
-
-        } catch (SQLException e) {
-            logger.error("Error logging transaction end: {}", context.getTransactionId(), e);
-            return false;
+        
+        if (dataSource == null) {
+            return incompleteTransactions; // 仅内存模式
         }
-    }
-
-    @Override
-    public TransactionContext getTransactionContext(String transactionId) {
-        if (transactionId == null || transactionId.isEmpty()) {
-            return null;
-        }
-
-        try (Connection conn = databaseAdapter.getConnection();
-             PreparedStatement stmt = conn.prepareStatement(
-                     "SELECT * FROM " + databaseAdapter.getTablePrefix() + "transaction_log " +
-                     "WHERE transaction_id = ?")) {
-
-            stmt.setString(1, transactionId);
-
-            try (ResultSet rs = stmt.executeQuery()) {
-                if (rs.next()) {
-                    return buildTransactionContext(rs);
+        
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement stmt = conn.prepareStatement(SELECT_INCOMPLETE_SQL);
+             ResultSet rs = stmt.executeQuery()) {
+            
+            while (rs.next()) {
+                TransactionContext context = buildContextFromResultSet(rs);
+                if (context != null && !memoryCache.containsKey(context.getTransactionId())) {
+                    incompleteTransactions.add(context);
                 }
             }
-
         } catch (SQLException e) {
-            logger.error("Error retrieving transaction context: {}", transactionId, e);
+            logger.error("获取未完成事务失败", e);
         }
+        
+        return incompleteTransactions;
+    }
 
+    @Override
+    public TransactionContext getTransactionLog(String transactionId) {
+        ensureInitialized();
+        
+        // 先从内存缓存查找
+        TransactionContext context = memoryCache.get(transactionId);
+        if (context != null) {
+            return context;
+        }
+        
+        if (dataSource == null) {
+            return null; // 仅内存模式
+        }
+        
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement stmt = conn.prepareStatement(SELECT_BY_ID_SQL)) {
+            
+            stmt.setString(1, transactionId);
+            
+            try (ResultSet rs = stmt.executeQuery()) {
+                if (rs.next()) {
+                    return buildContextFromResultSet(rs);
+                }
+            }
+        } catch (SQLException e) {
+            logger.error("获取事务日志失败: {}", transactionId, e);
+        }
+        
         return null;
     }
 
     @Override
-    public List<TransactionContext> getUnfinishedTransactions() {
-        List<TransactionContext> unfinishedTransactions = new ArrayList<>();
-
-        try (Connection conn = databaseAdapter.getConnection();
-             PreparedStatement stmt = conn.prepareStatement(
-                     "SELECT * FROM " + databaseAdapter.getTablePrefix() + "transaction_log " +
-                     "WHERE status NOT IN (?, ?) AND start_time > ?")) {
-
-            // 查询未完成的事务（非COMMITTED和ROLLED_BACK状态）
-            stmt.setString(1, TransactionStatus.COMMITTED.name());
-            stmt.setString(2, TransactionStatus.ROLLED_BACK.name());
-            
-            // 只恢复最近24小时内的未完成事务
-            long oneDayAgo = System.currentTimeMillis() - (24 * 60 * 60 * 1000);
-            stmt.setTimestamp(3, new Timestamp(oneDayAgo));
-
-            try (ResultSet rs = stmt.executeQuery()) {
-                while (rs.next()) {
-                    TransactionContext context = buildTransactionContext(rs);
-                    unfinishedTransactions.add(context);
-                }
-            }
-
-        } catch (SQLException e) {
-            logger.error("Error retrieving unfinished transactions", e);
+    public void removeTransactionLog(String transactionId) {
+        ensureInitialized();
+        
+        // 从内存缓存移除
+        memoryCache.remove(transactionId);
+        
+        if (dataSource == null) {
+            return; // 仅内存模式
         }
-
-        return unfinishedTransactions;
+        
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement stmt = conn.prepareStatement(DELETE_SQL)) {
+            
+            stmt.setString(1, transactionId);
+            stmt.executeUpdate();
+            logger.debug("事务日志已删除: {}", transactionId);
+        } catch (SQLException e) {
+            logger.error("删除事务日志失败: {}", transactionId, e);
+        }
     }
 
     @Override
-    public int cleanupTransactionLogs(long beforeTime) {
-        try (Connection conn = databaseAdapter.getConnection();
-             PreparedStatement stmt = conn.prepareStatement(
-                     "DELETE FROM " + databaseAdapter.getTablePrefix() + "transaction_log " +
-                     "WHERE (status = ? OR status = ?) AND start_time < ?")) {
-
-            // 只清理已完成的事务（COMMITTED或ROLLED_BACK状态）
-            stmt.setString(1, TransactionStatus.COMMITTED.name());
-            stmt.setString(2, TransactionStatus.ROLLED_BACK.name());
-            stmt.setTimestamp(3, new Timestamp(beforeTime));
-
+    public void cleanExpiredLogs(int expiredHours) {
+        ensureInitialized();
+        
+        if (dataSource == null) {
+            // 内存模式下清理过期缓存
+            long expiredTime = System.currentTimeMillis() - (expiredHours * 60 * 60 * 1000L);
+            memoryCache.entrySet().removeIf(entry -> {
+                TransactionContext context = entry.getValue();
+                return isCompleteStatus(context.getStatus()) && 
+                       context.getStartTime().getTime() < expiredTime;
+            });
+            return;
+        }
+        
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement stmt = conn.prepareStatement(CLEANUP_SQL)) {
+            
+            long expiredTime = System.currentTimeMillis() - (expiredHours * 60 * 60 * 1000L);
+            stmt.setTimestamp(1, new Timestamp(expiredTime));
+            
             int rows = stmt.executeUpdate();
-            logger.info("Cleaned up {} transaction logs before {}", rows, new Timestamp(beforeTime));
-            return rows;
-
+            logger.info("清理了 {} 条过期事务日志", rows);
         } catch (SQLException e) {
-            logger.error("Error cleaning up transaction logs", e);
-            return 0;
+            logger.error("清理过期事务日志失败", e);
+        }
+    }
+
+    @Override
+    public void close() {
+        if (dataSource != null) {
+            // 如果有需要，关闭数据源连接
+            logger.info("事务日志管理器已关闭");
+        }
+        
+        memoryCache.clear();
+    }
+
+    /**
+     * 确保已初始化
+     */
+    private void ensureInitialized() {
+        if (!initialized) {
+            initialize();
         }
     }
 
     /**
      * 从ResultSet构建事务上下文
-     *
-     * @param rs ResultSet
-     * @return 事务上下文
-     * @throws SQLException SQL异常
      */
-    private TransactionContext buildTransactionContext(ResultSet rs) throws SQLException {
-        TransactionContext context = new TransactionContext();
-        context.setTransactionId(rs.getString("transaction_id"));
-        context.setName(rs.getString("name"));
-        context.setProtocol(TransactionProtocol.valueOf(rs.getString("protocol")));
-        context.setStatus(TransactionStatus.valueOf(rs.getString("status")));
-        context.setStartTime(rs.getTimestamp("start_time").getTime());
-        context.setTimeout(rs.getLong("timeout"));
-        context.setReadOnly(rs.getBoolean("read_only"));
-
-        Timestamp endTime = rs.getTimestamp("end_time");
-        if (endTime != null) {
-            context.setEndTime(endTime.getTime());
-        }
-
-        // 反序列化参与者信息
-        String participantsJson = rs.getString("participants");
-        if (participantsJson != null && !participantsJson.isEmpty()) {
-            try {
-                Map<String, String> participants = objectMapper.readValue(participantsJson, 
-                        objectMapper.getTypeFactory().constructMapType(HashMap.class, String.class, String.class));
-                for (Map.Entry<String, String> entry : participants.entrySet()) {
-                    context.addParticipant(entry.getKey(), entry.getValue());
-                }
-            } catch (JsonProcessingException e) {
-                logger.error("Error deserializing participants for transaction: {}", context.getTransactionId(), e);
-            }
-        }
-
-        // 反序列化属性信息
-        String attributesJson = rs.getString("attributes");
-        if (attributesJson != null && !attributesJson.isEmpty()) {
-            try {
-                Map<String, String> attributes = objectMapper.readValue(attributesJson, 
-                        objectMapper.getTypeFactory().constructMapType(HashMap.class, String.class, String.class));
-                context.setAttributes(attributes);
-            } catch (JsonProcessingException e) {
-                logger.error("Error deserializing attributes for transaction: {}", context.getTransactionId(), e);
-            }
-        }
-
+    private TransactionContext buildContextFromResultSet(ResultSet rs) throws SQLException {
+        String txId = rs.getString("transaction_id");
+        String protocolName = rs.getString("protocol");
+        String statusName = rs.getString("status");
+        Timestamp startTime = rs.getTimestamp("start_time");
+        long timeout = rs.getLong("timeout_ms");
+        String participantsStr = rs.getString("participants");
+        String attributesStr = rs.getString("attributes");
+        
+        TransactionContext context = TransactionContext.builder()
+                .transactionId(txId)
+                .protocol(TransactionProtocol.valueOf(protocolName))
+                .status(TransactionStatus.valueOf(statusName))
+                .startTime(new Date(startTime.getTime()))
+                .timeout(timeout)
+                .participants(deserializeMap(participantsStr))
+                .attributes(deserializeMap(attributesStr))
+                .build();
+        
         return context;
     }
 
     /**
-     * 序列化参与者信息为JSON
-     *
-     * @param participants 参与者信息
-     * @return JSON字符串
+     * 序列化Map为字符串
      */
-    private String serializeParticipants(Map<String, String> participants) {
-        if (participants == null || participants.isEmpty()) {
+    private String serializeMap(Map<String, ?> map) {
+        if (map == null || map.isEmpty()) {
             return "{}";
         }
-
-        try {
-            return objectMapper.writeValueAsString(participants);
-        } catch (JsonProcessingException e) {
-            logger.error("Error serializing participants", e);
-            return "{}";
+        
+        StringBuilder sb = new StringBuilder("{");
+        boolean first = true;
+        for (Map.Entry<String, ?> entry : map.entrySet()) {
+            if (!first) {
+                sb.append(",");
+            }
+            sb.append("\"").append(entry.getKey()).append("\":\"")
+              .append(entry.getValue()).append("\"");
+            first = false;
         }
+        sb.append("}");
+        return sb.toString();
     }
 
     /**
-     * 序列化属性信息为JSON
-     *
-     * @param attributes 属性信息
-     * @return JSON字符串
+     * 反序列化字符串为Map
      */
-    private String serializeAttributes(Map<String, String> attributes) {
-        if (attributes == null || attributes.isEmpty()) {
-            return "{}";
+    private Map<String, Object> deserializeMap(String str) {
+        Map<String, Object> map = new java.util.HashMap<>();
+        if (str == null || str.trim().isEmpty() || "{}".equals(str.trim())) {
+            return map;
         }
-
+        
+        // 简单的JSON解析（生产环境建议使用Jackson等库）
         try {
-            return objectMapper.writeValueAsString(attributes);
-        } catch (JsonProcessingException e) {
-            logger.error("Error serializing attributes", e);
-            return "{}";
+            str = str.trim();
+            if (str.startsWith("{") && str.endsWith("}")) {
+                str = str.substring(1, str.length() - 1);
+                String[] pairs = str.split(",");
+                for (String pair : pairs) {
+                    String[] kv = pair.split(":");
+                    if (kv.length == 2) {
+                        String key = kv[0].trim().replaceAll("\"", "");
+                        String value = kv[1].trim().replaceAll("\"", "");
+                        map.put(key, value);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            logger.warn("反序列化Map失败: {}", str, e);
         }
+        
+        return map;
+    }
+
+    /**
+     * 判断是否为完成状态
+     */
+    private boolean isCompleteStatus(TransactionStatus status) {
+        return status == TransactionStatus.COMMITTED || 
+               status == TransactionStatus.ROLLED_BACK;
     }
 }
+

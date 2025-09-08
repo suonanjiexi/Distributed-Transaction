@@ -1,7 +1,7 @@
 package com.dtx.spring;
 
-import com.dtx.manager.DefaultTransactionManager;
-import com.dtx.manager.TransactionManager;
+import com.dtx.core.DefaultTransactionManager;
+import com.dtx.core.TransactionManager;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;

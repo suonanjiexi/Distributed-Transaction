@@ -87,6 +87,20 @@ public interface DatabaseAdapter {
     boolean supportsXA();
 
     /**
+     * 是否支持保存点
+     *
+     * @return 是否支持
+     */
+    boolean supportsSavepoints();
+
+    /**
+     * 是否支持分布式事务
+     *
+     * @return 是否支持
+     */
+    boolean supportsDistributedTransactions();
+
+    /**
      * 获取数据库类型
      * @return 数据库类型
      */

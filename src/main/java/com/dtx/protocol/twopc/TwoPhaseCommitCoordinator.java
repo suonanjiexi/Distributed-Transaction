@@ -4,7 +4,7 @@ import com.dtx.core.TransactionContext;
 import com.dtx.core.TransactionParticipant;
 import com.dtx.core.TransactionStatus;
 import com.dtx.exception.DistributedTransactionException;
-import com.dtx.manager.TransactionCoordinator;
+import com.dtx.core.TransactionCoordinator;
 import lombok.extern.slf4j.Slf4j;
 
 import java.util.List;

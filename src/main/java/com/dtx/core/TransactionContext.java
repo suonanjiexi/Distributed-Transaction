@@ -10,6 +10,9 @@ import java.util.Date;
 import java.util.Map;
 import java.util.HashMap;
 import java.util.UUID;
+import java.util.List;
+import java.util.ArrayList;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
  * 分布式事务上下文
@@ -56,12 +59,20 @@ public class TransactionContext implements Serializable {
     /**
      * 事务参与者列表
      */
-    private Map<String, String> participants;
+    @Builder.Default
+    private Map<String, String> participants = new HashMap<>();
+    
+    /**
+     * 事务参与者对象列表
+     */
+    @Builder.Default
+    private List<TransactionParticipant> participantList = new CopyOnWriteArrayList<>();
 
     /**
      * 事务附加属性
      */
-    private Map<String, Object> attributes;
+    @Builder.Default
+    private Map<String, Object> attributes = new HashMap<>();
 
     /**
      * 创建新的事务上下文
@@ -79,6 +90,7 @@ public class TransactionContext implements Serializable {
                 .startTime(new Date())
                 .timeout(timeout)
                 .participants(new HashMap<>())
+                .participantList(new CopyOnWriteArrayList<>())
                 .attributes(new HashMap<>())
                 .build();
     }
@@ -99,6 +111,7 @@ public class TransactionContext implements Serializable {
                 .startTime(new Date())
                 .timeout(parent.getTimeout())
                 .participants(new HashMap<>())
+                .participantList(new CopyOnWriteArrayList<>())
                 .attributes(new HashMap<>())
                 .build();
     }
@@ -150,5 +163,77 @@ public class TransactionContext implements Serializable {
         }
         long elapsed = System.currentTimeMillis() - startTime.getTime();
         return elapsed > timeout;
+    }
+    
+    /**
+     * 注册事务参与者
+     *
+     * @param participant 事务参与者
+     */
+    public void registerParticipant(TransactionParticipant participant) {
+        if (participantList == null) {
+            participantList = new CopyOnWriteArrayList<>();
+        }
+        participantList.add(participant);
+        addParticipant(participant.getParticipantId(), participant.getResourceUrl());
+    }
+    
+    /**
+     * 获取事务参与者列表
+     *
+     * @return 参与者列表
+     */
+    public List<TransactionParticipant> getParticipants() {
+        return participantList != null ? participantList : new ArrayList<>();
+    }
+    
+    /**
+     * 移除事务参与者
+     *
+     * @param participantId 参与者ID
+     */
+    public void removeParticipant(String participantId) {
+        if (participants != null) {
+            participants.remove(participantId);
+        }
+        if (participantList != null) {
+            participantList.removeIf(p -> p.getParticipantId().equals(participantId));
+        }
+    }
+    
+    /**
+     * 注册事务参与者
+     *
+     * @param participant 事务参与者
+     */
+    public void registerParticipant(TransactionParticipant participant) {
+        if (participantList == null) {
+            participantList = new CopyOnWriteArrayList<>();
+        }
+        participantList.add(participant);
+        addParticipant(participant.getParticipantId(), participant.getResourceUrl());
+    }
+    
+    /**
+     * 获取事务参与者列表
+     *
+     * @return 参与者列表
+     */
+    public List<TransactionParticipant> getParticipants() {
+        return participantList != null ? participantList : new ArrayList<>();
+    }
+    
+    /**
+     * 移除事务参与者
+     *
+     * @param participantId 参与者ID
+     */
+    public void removeParticipant(String participantId) {
+        if (participants != null) {
+            participants.remove(participantId);
+        }
+        if (participantList != null) {
+            participantList.removeIf(p -> p.getParticipantId().equals(participantId));
+        }
     }
 }
