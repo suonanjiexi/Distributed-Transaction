@@ -5,6 +5,7 @@ import com.dtx.core.TransactionProtocol;
 import com.dtx.core.TransactionStatus;
 import com.dtx.datasource.DatabaseAdapter;
 import com.dtx.datasource.DatabaseAdapterFactory;
+import com.dtx.monitor.TransactionMonitor;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -16,8 +17,10 @@ import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
  * 数据库事务日志管理器实现
@@ -43,6 +46,24 @@ public class DatabaseTransactionLogManager implements TransactionLogManager {
     private final Map<String, TransactionContext> memoryCache = new ConcurrentHashMap<>();
     
     /**
+     * 统计信息
+     */
+    private final AtomicLong totalLogCount = new AtomicLong(0);
+    private final AtomicLong successLogCount = new AtomicLong(0);
+    private final AtomicLong failedLogCount = new AtomicLong(0);
+    private final AtomicLong recoveriesPerformed = new AtomicLong(0);
+    
+    /**
+     * 读写锁，保护缓存操作
+     */
+    private final ReentrantReadWriteLock cacheLock = new ReentrantReadWriteLock();
+    
+    /**
+     * 事务监控器引用
+     */
+    private TransactionMonitor monitor;
+    
+    /**
      * 是否已初始化
      */
     private volatile boolean initialized = false;
@@ -57,22 +78,38 @@ public class DatabaseTransactionLogManager implements TransactionLogManager {
         "  timeout_ms BIGINT NOT NULL," +
         "  participants TEXT," +
         "  attributes TEXT," +
+        "  error_message TEXT," +
+        "  retry_count INT DEFAULT 0," +
+        "  recovery_attempts INT DEFAULT 0," +
+        "  execution_time_ms BIGINT DEFAULT 0," +
         "  create_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP," +
         "  update_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP" +
-        ")";
+        ")";;
     
     private static final String INSERT_SQL = 
-        "INSERT INTO dtx_transaction_log (transaction_id, protocol, status, start_time, timeout_ms, participants, attributes) " +
-        "VALUES (?, ?, ?, ?, ?, ?, ?)";
+        "INSERT INTO dtx_transaction_log (transaction_id, protocol, status, start_time, timeout_ms, participants, attributes, error_message, retry_count) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";;
     
     private static final String UPDATE_STATUS_SQL = 
-        "UPDATE dtx_transaction_log SET status = ?, update_time = CURRENT_TIMESTAMP WHERE transaction_id = ?";
+        "UPDATE dtx_transaction_log SET status = ?, execution_time_ms = ?, error_message = ?, update_time = CURRENT_TIMESTAMP WHERE transaction_id = ?";
+    
+    private static final String UPDATE_RETRY_COUNT_SQL = 
+        "UPDATE dtx_transaction_log SET retry_count = retry_count + 1, update_time = CURRENT_TIMESTAMP WHERE transaction_id = ?";
+    
+    private static final String UPDATE_RECOVERY_ATTEMPTS_SQL = 
+        "UPDATE dtx_transaction_log SET recovery_attempts = recovery_attempts + 1, update_time = CURRENT_TIMESTAMP WHERE transaction_id = ?";;
     
     private static final String SELECT_BY_ID_SQL = 
         "SELECT * FROM dtx_transaction_log WHERE transaction_id = ?";
     
     private static final String SELECT_INCOMPLETE_SQL = 
-        "SELECT * FROM dtx_transaction_log WHERE status NOT IN ('COMMITTED', 'ROLLED_BACK')";
+        "SELECT * FROM dtx_transaction_log WHERE status NOT IN ('COMMITTED', 'ROLLED_BACK') ORDER BY create_time ASC";
+    
+    private static final String SELECT_BY_STATUS_SQL = 
+        "SELECT * FROM dtx_transaction_log WHERE status = ? ORDER BY create_time DESC LIMIT ?";
+    
+    private static final String SELECT_STATS_SQL = 
+        "SELECT status, COUNT(*) as count, AVG(execution_time_ms) as avg_time FROM dtx_transaction_log GROUP BY status";;
     
     private static final String DELETE_SQL = 
         "DELETE FROM dtx_transaction_log WHERE transaction_id = ?";
@@ -94,6 +131,19 @@ public class DatabaseTransactionLogManager implements TransactionLogManager {
      */
     public DatabaseTransactionLogManager(DataSource dataSource) {
         this.dataSource = dataSource;
+        this.monitor = TransactionMonitor.getInstance();
+        initialize();
+    }
+    
+    /**
+     * 构造函数
+     * 
+     * @param dataSource 数据源
+     * @param monitor 事务监控器
+     */
+    public DatabaseTransactionLogManager(DataSource dataSource, TransactionMonitor monitor) {
+        this.dataSource = dataSource;
+        this.monitor = monitor != null ? monitor : TransactionMonitor.getInstance();
         initialize();
     }
     
@@ -144,8 +194,13 @@ public class DatabaseTransactionLogManager implements TransactionLogManager {
     public void logTransactionBegin(TransactionContext context) {
         ensureInitialized();
         
-        // 更新内存缓存
-        memoryCache.put(context.getTransactionId(), context);
+        cacheLock.writeLock().lock();
+        try {
+            // 更新内存缓存
+            memoryCache.put(context.getTransactionId(), context);
+        } finally {
+            cacheLock.writeLock().unlock();
+        }
         
         if (dataSource == null) {
             return; // 仅内存模式
@@ -161,11 +216,22 @@ public class DatabaseTransactionLogManager implements TransactionLogManager {
             stmt.setLong(5, context.getTimeout());
             stmt.setString(6, serializeParticipants(context.getParticipants()));
             stmt.setString(7, serializeMap(context.getAttributes()));
+            stmt.setString(8, null); // error_message
+            stmt.setInt(9, 0); // retry_count
             
             stmt.executeUpdate();
+            totalLogCount.incrementAndGet();
+            successLogCount.incrementAndGet();
+            
             logger.debug("事务开始日志已记录: {}", context.getTransactionId());
         } catch (SQLException e) {
+            failedLogCount.incrementAndGet();
             logger.error("记录事务开始日志失败: {}", context.getTransactionId(), e);
+            
+            // 通知监控器
+            if (monitor != null) {
+                monitor.recordTransactionError(context.getTransactionId(), e);
+            }
         }
     }
 
@@ -177,32 +243,65 @@ public class DatabaseTransactionLogManager implements TransactionLogManager {
 
     @Override
     public void logTransactionCommit(TransactionContext context) {
-        logTransactionStatusChange(context.getTransactionId(), 
-                context.getStatus(), TransactionStatus.COMMITTED);
+        long executionTime = System.currentTimeMillis() - context.getStartTime().getTime();
+        logTransactionStatusChangeWithDetails(context.getTransactionId(), 
+                context.getStatus(), TransactionStatus.COMMITTED, executionTime, null);
         
-        // 从内存缓存中移除
-        memoryCache.remove(context.getTransactionId());
+        cacheLock.writeLock().lock();
+        try {
+            // 从内存缓存中移除
+            memoryCache.remove(context.getTransactionId());
+        } finally {
+            cacheLock.writeLock().unlock();
+        }
     }
 
     @Override
     public void logTransactionRollback(TransactionContext context) {
-        logTransactionStatusChange(context.getTransactionId(), 
-                context.getStatus(), TransactionStatus.ROLLED_BACK);
+        long executionTime = System.currentTimeMillis() - context.getStartTime().getTime();
+        String errorMessage = context.getAttribute("errorMessage") != null ? 
+                context.getAttribute("errorMessage").toString() : null;
+        logTransactionStatusChangeWithDetails(context.getTransactionId(), 
+                context.getStatus(), TransactionStatus.ROLLED_BACK, executionTime, errorMessage);
         
-        // 从内存缓存中移除
-        memoryCache.remove(context.getTransactionId());
+        cacheLock.writeLock().lock();
+        try {
+            // 从内存缓存中移除
+            memoryCache.remove(context.getTransactionId());
+        } finally {
+            cacheLock.writeLock().unlock();
+        }
     }
 
     @Override
     public void logTransactionStatusChange(String transactionId, 
                                          TransactionStatus oldStatus, 
                                          TransactionStatus newStatus) {
+        logTransactionStatusChangeWithDetails(transactionId, oldStatus, newStatus, 0, null);
+    }
+    
+    /**
+     * 记录事务状态变更（带详细信息）
+     */
+    public void logTransactionStatusChangeWithDetails(String transactionId, 
+                                                     TransactionStatus oldStatus, 
+                                                     TransactionStatus newStatus,
+                                                     long executionTime,
+                                                     String errorMessage) {
         ensureInitialized();
         
-        // 更新内存缓存
-        TransactionContext context = memoryCache.get(transactionId);
-        if (context != null) {
-            context.setStatus(newStatus);
+        cacheLock.writeLock().lock();
+        try {
+            // 更新内存缓存
+            TransactionContext context = memoryCache.get(transactionId);
+            if (context != null) {
+                context.setStatus(newStatus);
+                if (errorMessage != null) {
+                    context.setAttribute("errorMessage", errorMessage);
+                }
+            }
+        } finally {
+            cacheLock.writeLock().unlock();
         }
         
         if (dataSource == null) {
@@ -213,12 +312,22 @@ public class DatabaseTransactionLogManager implements TransactionLogManager {
              PreparedStatement stmt = conn.prepareStatement(UPDATE_STATUS_SQL)) {
             
             stmt.setString(1, newStatus.name());
-            stmt.setString(2, transactionId);
+            stmt.setLong(2, executionTime);
+            stmt.setString(3, errorMessage);
+            stmt.setString(4, transactionId);
             
             stmt.executeUpdate();
+            successLogCount.incrementAndGet();
+            
             logger.debug("事务状态已更新: {} {} -> {}", transactionId, oldStatus, newStatus);
         } catch (SQLException e) {
+            failedLogCount.incrementAndGet();
             logger.error("更新事务状态失败: {}", transactionId, e);
+            
+            // 通知监控器
+            if (monitor != null) {
+                monitor.recordTransactionError(transactionId, e);
+            }
         }
     }
 
@@ -316,11 +425,16 @@ public class DatabaseTransactionLogManager implements TransactionLogManager {
         if (dataSource == null) {
             // 内存模式下清理过期缓存
             long expiredTime = System.currentTimeMillis() - (expiredHours * 60 * 60 * 1000L);
-            memoryCache.entrySet().removeIf(entry -> {
-                TransactionContext context = entry.getValue();
-                return isCompleteStatus(context.getStatus()) && 
-                       context.getStartTime().getTime() < expiredTime;
-            });
+            cacheLock.writeLock().lock();
+            try {
+                memoryCache.entrySet().removeIf(entry -> {
+                    TransactionContext context = entry.getValue();
+                    return isCompleteStatus(context.getStatus()) && 
+                           context.getStartTime().getTime() < expiredTime;
+                });
+            } finally {
+                cacheLock.writeLock().unlock();
+            }
             return;
         }
         
@@ -333,8 +447,133 @@ public class DatabaseTransactionLogManager implements TransactionLogManager {
             int rows = stmt.executeUpdate();
             logger.info("清理了 {} 条过期事务日志", rows);
         } catch (SQLException e) {
+            failedLogCount.incrementAndGet();
             logger.error("清理过期事务日志失败", e);
         }
+    }
+
+    /**
+     * 记录事务重试
+     */
+    public void recordTransactionRetry(String transactionId) {
+        ensureInitialized();
+        
+        if (dataSource == null) {
+            return; // 仅内存模式
+        }
+        
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement stmt = conn.prepareStatement(UPDATE_RETRY_COUNT_SQL)) {
+            
+            stmt.setString(1, transactionId);
+            stmt.executeUpdate();
+            
+            logger.debug("事务重试记录已更新: {}", transactionId);
+        } catch (SQLException e) {
+            logger.error("更新事务重试记录失败: {}", transactionId, e);
+        }
+    }
+    
+    /**
+     * 记录事务恢复尝试
+     */
+    public void recordRecoveryAttempt(String transactionId) {
+        ensureInitialized();
+        recoveriesPerformed.incrementAndGet();
+        
+        if (dataSource == null) {
+            return; // 仅内存模式
+        }
+        
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement stmt = conn.prepareStatement(UPDATE_RECOVERY_ATTEMPTS_SQL)) {
+            
+            stmt.setString(1, transactionId);
+            stmt.executeUpdate();
+            
+            logger.debug("事务恢复尝试记录已更新: {}", transactionId);
+        } catch (SQLException e) {
+            logger.error("更新事务恢复尝试记录失败: {}", transactionId, e);
+        }
+    }
+    
+    /**
+     * 获取指定状态的事务日志
+     */
+    public List<TransactionContext> getTransactionsByStatus(TransactionStatus status, int limit) {
+        ensureInitialized();
+        
+        List<TransactionContext> transactions = new ArrayList<>();
+        
+        if (dataSource == null) {
+            // 从内存缓存获取
+            cacheLock.readLock().lock();
+            try {
+                for (TransactionContext context : memoryCache.values()) {
+                    if (context.getStatus() == status) {
+                        transactions.add(context);
+                        if (transactions.size() >= limit) {
+                            break;
+                        }
+                    }
+                }
+            } finally {
+                cacheLock.readLock().unlock();
+            }
+            return transactions;
+        }
+        
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement stmt = conn.prepareStatement(SELECT_BY_STATUS_SQL)) {
+            
+            stmt.setString(1, status.name());
+            stmt.setInt(2, limit);
+            
+            try (ResultSet rs = stmt.executeQuery()) {
+                while (rs.next()) {
+                    TransactionContext context = buildContextFromResultSet(rs);
+                    if (context != null) {
+                        transactions.add(context);
+                    }
+                }
+            }
+        } catch (SQLException e) {
+            logger.error("获取指定状态事务失败: {}", status, e);
+        }
+        
+        return transactions;
+    }
+    
+    /**
+     * 获取日志统计信息
+     */
+    public LogStatistics getLogStatistics() {
+        LogStatistics stats = new LogStatistics();
+        stats.totalLogCount = totalLogCount.get();
+        stats.successLogCount = successLogCount.get();
+        stats.failedLogCount = failedLogCount.get();
+        stats.recoveriesPerformed = recoveriesPerformed.get();
+        stats.cacheSize = memoryCache.size();
+        
+        if (dataSource != null) {
+            try (Connection conn = dataSource.getConnection();
+                 PreparedStatement stmt = conn.prepareStatement(SELECT_STATS_SQL);
+                 ResultSet rs = stmt.executeQuery()) {
+                
+                while (rs.next()) {
+                    String status = rs.getString("status");
+                    long count = rs.getLong("count");
+                    double avgTime = rs.getDouble("avg_time");
+                    
+                    stats.statusCounts.put(status, count);
+                    stats.averageExecutionTimes.put(status, avgTime);
+                }
+            } catch (SQLException e) {
+                logger.error("获取日志统计信息失败", e);
+            }
+        }
+        
+        return stats;
     }
 
     @Override
@@ -519,6 +758,49 @@ public class DatabaseTransactionLogManager implements TransactionLogManager {
     private boolean isCompleteStatus(TransactionStatus status) {
         return status == TransactionStatus.COMMITTED || 
                status == TransactionStatus.ROLLED_BACK;
+    }
+    
+    /**
+     * 日志统计信息类
+     */
+    public static class LogStatistics {
+        public long totalLogCount = 0;
+        public long successLogCount = 0;
+        public long failedLogCount = 0;
+        public long recoveriesPerformed = 0;
+        public int cacheSize = 0;
+        public Map<String, Long> statusCounts = new ConcurrentHashMap<>();
+        public Map<String, Double> averageExecutionTimes = new ConcurrentHashMap<>();
+        
+        @Override
+        public String toString() {
+            StringBuilder sb = new StringBuilder();
+            sb.append("LogStatistics{");
+            sb.append("total=").append(totalLogCount);
+            sb.append(", success=").append(successLogCount);
+            sb.append(", failed=").append(failedLogCount);
+            sb.append(", recoveries=").append(recoveriesPerformed);
+            sb.append(", cacheSize=").append(cacheSize);
+            
+            // 状态分布
+            sb.append(", status={");
+            boolean first = true;
+            for (Map.Entry<String, Long> entry : statusCounts.entrySet()) {
+                if (!first) sb.append(", ");
+                sb.append(entry.getKey()).append("=").append(entry.getValue());
+                first = false;
+            }
+            sb.append("}");
+            
+            // 成功率
+            if (totalLogCount > 0) {
+                double successRate = (double) successLogCount / totalLogCount * 100;
+                sb.append(", successRate=").append(String.format("%.2f%%", successRate));
+            }
+            
+            sb.append("}");
+            return sb.toString();
+        }
     }
 }
 

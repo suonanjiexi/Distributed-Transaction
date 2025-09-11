@@ -6,6 +6,7 @@ import com.dtx.core.TransactionContext;
 import com.dtx.core.TransactionProtocol;
 import com.dtx.exception.DistributedTransactionException;
 import com.dtx.core.TransactionManager;
+import com.dtx.monitor.TransactionMonitor;
 import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -27,13 +28,20 @@ import java.util.Set;
 @Aspect
 @Component
 @Order(0) // 确保在Spring事务之前执行
-@RequiredArgsConstructor
 public class DistributedTransactionAspect {
 
     private static final Logger log = LoggerFactory.getLogger(DistributedTransactionAspect.class);
 
     private final TransactionManager transactionManager;
-    private final DistributedTransactionProperties properties;
+    private final TransactionMonitor monitor;
+    
+    /**
+     * 构造函数
+     */
+    public DistributedTransactionAspect(TransactionManager transactionManager, TransactionMonitor monitor) {
+        this.transactionManager = transactionManager;
+        this.monitor = monitor;
+    }
 
     /**
      * 环绕通知，拦截带有@DistributedTransaction注解的方法
@@ -50,15 +58,9 @@ public class DistributedTransactionAspect {
             return joinPoint.proceed();
         }
         
-        // 如果分布式事务未启用，直接执行方法
-        if (!properties.isEnabled()) {
-            log.debug("Distributed transaction is disabled, executing method directly: {}", method.getName());
-            return joinPoint.proceed();
-        }
-        
         // 获取事务属性
         TransactionProtocol protocol = annotation.protocol();
-        long timeout = annotation.timeout() > 0 ? annotation.timeout() : properties.getDefaultTimeout();
+        long timeout = annotation.timeout() > 0 ? annotation.timeout() : 30000L;
         Propagation propagation = annotation.propagation();
         boolean readOnly = annotation.readOnly();
         
@@ -77,6 +79,8 @@ public class DistributedTransactionAspect {
                         // 如果没有事务，创建新事务
                         context = transactionManager.begin(protocol, timeout);
                         isNewTransaction = true;
+                        // 记录事务开始监控
+                        monitor.recordTransactionStart(context.getTransactionId(), protocol);
                     } else {
                         // 使用现有事务
                         context = transactionManager.getTransaction(currentTransactionId);
@@ -91,6 +95,8 @@ public class DistributedTransactionAspect {
                         context = transactionManager.beginChildTransaction(currentTransactionId, protocol, timeout);
                     }
                     isNewTransaction = true;
+                    // 记录事务开始监控
+                    monitor.recordTransactionStart(context.getTransactionId(), protocol);
                     break;
                     
                 case SUPPORTS:
@@ -131,10 +137,14 @@ public class DistributedTransactionAspect {
                         // 如果没有事务，创建新事务
                         context = transactionManager.begin(protocol, timeout);
                         isNewTransaction = true;
+                        // 记录事务开始监控
+                        monitor.recordTransactionStart(context.getTransactionId(), protocol);
                     } else {
                         // 创建嵌套事务（当前实现为子事务）
                         context = transactionManager.beginChildTransaction(currentTransactionId, protocol, timeout);
                         isNewTransaction = true;
+                        // 记录事务开始监控
+                        monitor.recordTransactionStart(context.getTransactionId(), protocol);
                     }
                     break;
             }
@@ -156,6 +166,9 @@ public class DistributedTransactionAspect {
         } catch (Throwable ex) {
             // 处理异常
             if (isNewTransaction && context != null) {
+                // 记录事务错误
+                monitor.recordTransactionError(context.getTransactionId(), ex);
+                
                 // 检查是否需要回滚
                 if (shouldRollback(ex, annotation)) {
                     rollbackTransaction(context.getTransactionId());
@@ -175,8 +188,12 @@ public class DistributedTransactionAspect {
         try {
             log.debug("Committing transaction: {}", transactionId);
             transactionManager.commit(transactionId);
+            // 记录事务完成
+            monitor.recordTransactionComplete(transactionId, com.dtx.core.TransactionStatus.COMMITTED);
         } catch (Exception e) {
             log.error("Error committing transaction: {}", transactionId, e);
+            // 记录事务错误
+            monitor.recordTransactionError(transactionId, e);
             throw new DistributedTransactionException(
                     "Error committing transaction",
                     e,
@@ -192,8 +209,12 @@ public class DistributedTransactionAspect {
         try {
             log.debug("Rolling back transaction: {}", transactionId);
             transactionManager.rollback(transactionId);
+            // 记录事务完成
+            monitor.recordTransactionComplete(transactionId, com.dtx.core.TransactionStatus.ROLLED_BACK);
         } catch (Exception e) {
             log.error("Error rolling back transaction: {}", transactionId, e);
+            // 记录事务错误
+            monitor.recordTransactionError(transactionId, e);
             throw new DistributedTransactionException(
                     "Error rolling back transaction",
                     e,

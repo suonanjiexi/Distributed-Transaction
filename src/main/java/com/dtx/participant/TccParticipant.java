@@ -61,4 +61,31 @@ public interface TccParticipant extends TransactionParticipant {
      * @param status 参与者状态
      */
     void setParticipantStatus(TccParticipantStatus status);
+    
+    /**
+     * 检查是否需要幂等性处理
+     *
+     * @return true表示需要幂等性处理
+     */
+    default boolean needsIdempotentHandling() {
+        return true;
+    }
+    
+    /**
+     * 获取重试次数
+     *
+     * @return 重试次数，-1表示不重试
+     */
+    default int getRetryCount() {
+        return 3;
+    }
+    
+    /**
+     * 获取重试间隔（毫秒）
+     *
+     * @return 重试间隔
+     */
+    default long getRetryInterval() {
+        return 1000L;
+    }
 }

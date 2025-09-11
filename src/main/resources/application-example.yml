@@ -1,0 +1,66 @@
+# 分布式事务框架示例配置
+spring:
+  application:
+    name: distributed-transaction-example
+  
+  # 数据源配置
+  datasource:
+    url: jdbc:mysql://localhost:3306/dtx_example?useUnicode=true&characterEncoding=utf8&useSSL=false&serverTimezone=Asia/Shanghai
+    username: root
+    password: password
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    hikari:
+      maximum-pool-size: 20
+      minimum-idle: 5
+      connection-timeout: 30000
+      idle-timeout: 600000
+      max-lifetime: 1800000
+
+# 分布式事务配置
+dtx:
+  enabled: true
+  default-timeout: 30000
+  timeout-check-interval: 10000
+  recovery-interval: 30000
+  max-retries: 3
+  retry-interval: 1000
+  enable-transaction-log: true
+  
+  # 数据库适配器配置
+  database:
+    type: mysql
+    auto-create-table: true
+    table-prefix: dtx_
+    enable-xa: false
+
+# 日志配置
+logging:
+  level:
+    com.dtx: DEBUG
+    com.dtx.example: INFO
+    org.springframework.transaction: DEBUG
+  pattern:
+    console: \"%d{yyyy-MM-dd HH:mm:ss} [%thread] %-5level %logger{50} - %msg%n\"
+
+# 服务器配置
+server:
+  port: 8080
+  servlet:
+    context-path: /dtx-example
+
+# 管理端点配置
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+  endpoint:
+    health:
+      show-details: always
+
+# 应用信息
+info:
+  app:
+    name: Distributed Transaction Example
+    version: 1.0.0
+    description: 分布式事务框架使用示例
