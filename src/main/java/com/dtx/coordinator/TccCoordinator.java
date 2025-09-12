@@ -115,33 +115,46 @@ public class TccCoordinator implements TransactionCoordinator {
      * @return 是否所有参与者的Try操作都成功
      */
     private boolean executeTry(TransactionContext context) {
-        logger.info("Executing Try phase for transaction [{}]", context.getTransactionId());
+        logger.info("执行Try阶段 [{}], 参与者数量: {}", 
+                context.getTransactionId(), context.getParticipants().size());
+        
+        if (context.getParticipants().isEmpty()) {
+            logger.warn("事务 [{}] 无参与者，直接标记为Tried", context.getTransactionId());
+            context.setStatus(TransactionStatus.TRIED);
+            return true;
+        }
+        
         context.setStatus(TransactionStatus.TRYING);
         
         List<TccParticipant> succeededParticipants = new ArrayList<>();
         boolean allSucceeded = true;
+        String failureReason = null;
         
         for (TransactionParticipant participant : context.getParticipants()) {
             if (!(participant instanceof TccParticipant)) {
-                logger.error("Participant [{}] is not a TccParticipant", participant.getParticipantId());
+                failureReason = "参与者 [" + participant.getParticipantId() + "] 不是TccParticipant";
+                logger.error(failureReason);
                 allSucceeded = false;
                 break;
             }
             
             TccParticipant tccParticipant = (TccParticipant) participant;
             try {
+                logger.debug("执行参与者 [{}] 的Try操作", tccParticipant.getParticipantId());
+                
                 boolean tryResult = tccParticipant.tryPhase(context);
                 if (tryResult) {
                     succeededParticipants.add(tccParticipant);
+                    logger.debug("参与者 [{}] Try操作成功", tccParticipant.getParticipantId());
                 } else {
-                    logger.warn("Try phase failed for participant [{}] in transaction [{}]", 
-                            tccParticipant.getParticipantId(), context.getTransactionId());
+                    failureReason = "参与者 [" + tccParticipant.getParticipantId() + "] Try阶段失败";
+                    logger.warn(failureReason);
                     allSucceeded = false;
                     break;
                 }
             } catch (Exception e) {
-                logger.error("Error occurred in Try phase for participant [{}] in transaction [{}]", 
-                        tccParticipant.getParticipantId(), context.getTransactionId(), e);
+                failureReason = "参与者 [" + tccParticipant.getParticipantId() + "] Try阶段异常: " + e.getMessage();
+                logger.error("参与者 [{}] Try阶段发生异常", tccParticipant.getParticipantId(), e);
                 allSucceeded = false;
                 break;
             }
@@ -149,20 +162,41 @@ public class TccCoordinator implements TransactionCoordinator {
         
         // 如果有参与者失败，则对已成功的参与者执行Cancel操作
         if (!allSucceeded && !succeededParticipants.isEmpty()) {
-            logger.info("Rolling back {} succeeded participants in transaction [{}]", 
+            logger.info("对 {} 个已成功的参与者执行补偿操作 [{}]", 
                     succeededParticipants.size(), context.getTransactionId());
             
+            int compensationFailures = 0;
             for (TccParticipant participant : succeededParticipants) {
                 try {
-                    participant.cancelPhase(context);
+                    boolean cancelResult = participant.cancelPhase(context);
+                    if (!cancelResult) {
+                        compensationFailures++;
+                        logger.error("参与者 [{}] 补偿操作失败", participant.getParticipantId());
+                    }
                 } catch (Exception e) {
-                    logger.error("Error occurred while cancelling participant [{}] in transaction [{}]", 
-                            participant.getParticipantId(), context.getTransactionId(), e);
+                    compensationFailures++;
+                    logger.error("参与者 [{}] 补偿操作异常", participant.getParticipantId(), e);
                 }
+            }
+            
+            if (compensationFailures > 0) {
+                logger.error("事务 [{}] 有 {} 个参与者补偿失败，需要手工干预", 
+                        context.getTransactionId(), compensationFailures);
+                context.setAttribute("compensationFailures", compensationFailures);
             }
         }
         
-        context.setStatus(allSucceeded ? TransactionStatus.TRIED : TransactionStatus.TRY_FAILED);
+        TransactionStatus finalStatus = allSucceeded ? TransactionStatus.TRIED : TransactionStatus.TRY_FAILED;
+        context.setStatus(finalStatus);
+        
+        if (failureReason != null) {
+            context.setAttribute("failureReason", failureReason);
+        }
+        
+        logger.info("Try阶段完成 [{}]: {}, 成功参与者: {}/{}", 
+                context.getTransactionId(), finalStatus, 
+                succeededParticipants.size(), context.getParticipants().size());
+        
         return allSucceeded;
     }
     
@@ -174,33 +208,74 @@ public class TccCoordinator implements TransactionCoordinator {
      * @return 是否所有参与者的Confirm操作都成功
      */
     private boolean executeConfirm(TransactionContext context) {
-        logger.info("Executing Confirm phase for transaction [{}]", context.getTransactionId());
+        logger.info("执行Confirm阶段 [{}], 参与者数量: {}", 
+                context.getTransactionId(), context.getParticipants().size());
+        
+        if (context.getParticipants().isEmpty()) {
+            logger.warn("事务 [{}] 无参与者，直接标记为Confirmed", context.getTransactionId());
+            context.setStatus(TransactionStatus.CONFIRMED);
+            return true;
+        }
+        
         context.setStatus(TransactionStatus.CONFIRMING);
         
+        int successCount = 0;
+        int failureCount = 0;
         boolean allConfirmed = true;
+        List<String> failureReasons = new ArrayList<>();
+        
         for (TransactionParticipant participant : context.getParticipants()) {
             if (!(participant instanceof TccParticipant)) {
-                logger.error("Participant [{}] is not a TccParticipant", participant.getParticipantId());
+                String reason = "参与者 [" + participant.getParticipantId() + "] 不是TccParticipant";
+                logger.error(reason);
+                failureReasons.add(reason);
                 allConfirmed = false;
+                failureCount++;
                 continue;
             }
             
             TccParticipant tccParticipant = (TccParticipant) participant;
             try {
+                logger.debug("执行参与者 [{}] 的Confirm操作", tccParticipant.getParticipantId());
+                
                 boolean confirmResult = tccParticipant.confirmPhase(context);
-                if (!confirmResult) {
-                    logger.error("Confirm phase failed for participant [{}] in transaction [{}]", 
-                            tccParticipant.getParticipantId(), context.getTransactionId());
+                if (confirmResult) {
+                    successCount++;
+                    logger.debug("参与者 [{}] Confirm操作成功", tccParticipant.getParticipantId());
+                } else {
+                    String reason = "参与者 [" + tccParticipant.getParticipantId() + "] Confirm阶段失败";
+                    logger.error(reason);
+                    failureReasons.add(reason);
                     allConfirmed = false;
+                    failureCount++;
                 }
             } catch (Exception e) {
-                logger.error("Error occurred in Confirm phase for participant [{}] in transaction [{}]", 
-                        tccParticipant.getParticipantId(), context.getTransactionId(), e);
+                String reason = "参与者 [" + tccParticipant.getParticipantId() + "] Confirm阶段异常: " + e.getMessage();
+                logger.error("参与者 [{}] Confirm阶段发生异常", tccParticipant.getParticipantId(), e);
+                failureReasons.add(reason);
                 allConfirmed = false;
+                failureCount++;
             }
         }
         
-        context.setStatus(allConfirmed ? TransactionStatus.CONFIRMED : TransactionStatus.CONFIRM_FAILED);
+        TransactionStatus finalStatus = allConfirmed ? TransactionStatus.CONFIRMED : TransactionStatus.CONFIRM_FAILED;
+        context.setStatus(finalStatus);
+        
+        // 记录统计信息和失败原因
+        if (failureCount > 0) {
+            context.setAttribute("confirmFailures", failureCount);
+            context.setAttribute("confirmFailureReasons", String.join("; ", failureReasons));
+        }
+        context.setAttribute("confirmSuccessCount", successCount);
+        
+        logger.info("Confirm阶段完成 [{}]: {}, 成功参与者: {}/{}", 
+                context.getTransactionId(), finalStatus, successCount, context.getParticipants().size());
+        
+        if (!failureReasons.isEmpty()) {
+            logger.warn("Confirm阶段失败原因 [{}]: {}", 
+                    context.getTransactionId(), String.join("; ", failureReasons));
+        }
+        
         return allConfirmed;
     }
     
@@ -212,33 +287,76 @@ public class TccCoordinator implements TransactionCoordinator {
      * @return 是否所有参与者的Cancel操作都成功
      */
     private boolean executeCancel(TransactionContext context) {
-        logger.info("Executing Cancel phase for transaction [{}]", context.getTransactionId());
+        logger.info("执行Cancel阶段 [{}], 参与者数量: {}", 
+                context.getTransactionId(), context.getParticipants().size());
+        
+        if (context.getParticipants().isEmpty()) {
+            logger.warn("事务 [{}] 无参与者，直接标记为Cancelled", context.getTransactionId());
+            context.setStatus(TransactionStatus.CANCELLED);
+            return true;
+        }
+        
         context.setStatus(TransactionStatus.CANCELLING);
         
+        int successCount = 0;
+        int failureCount = 0;
         boolean allCancelled = true;
+        List<String> failureReasons = new ArrayList<>();
+        
         for (TransactionParticipant participant : context.getParticipants()) {
             if (!(participant instanceof TccParticipant)) {
-                logger.error("Participant [{}] is not a TccParticipant", participant.getParticipantId());
+                String reason = "参与者 [" + participant.getParticipantId() + "] 不是TccParticipant";
+                logger.error(reason);
+                failureReasons.add(reason);
                 allCancelled = false;
+                failureCount++;
                 continue;
             }
             
             TccParticipant tccParticipant = (TccParticipant) participant;
             try {
+                logger.debug("执行参与者 [{}] 的Cancel操作", tccParticipant.getParticipantId());
+                
                 boolean cancelResult = tccParticipant.cancelPhase(context);
-                if (!cancelResult) {
-                    logger.error("Cancel phase failed for participant [{}] in transaction [{}]", 
-                            tccParticipant.getParticipantId(), context.getTransactionId());
+                if (cancelResult) {
+                    successCount++;
+                    logger.debug("参与者 [{}] Cancel操作成功", tccParticipant.getParticipantId());
+                } else {
+                    String reason = "参与者 [" + tccParticipant.getParticipantId() + "] Cancel阶段失败";
+                    logger.error(reason);
+                    failureReasons.add(reason);
                     allCancelled = false;
+                    failureCount++;
                 }
             } catch (Exception e) {
-                logger.error("Error occurred in Cancel phase for participant [{}] in transaction [{}]", 
-                        tccParticipant.getParticipantId(), context.getTransactionId(), e);
+                String reason = "参与者 [" + tccParticipant.getParticipantId() + "] Cancel阶段异常: " + e.getMessage();
+                logger.error("参与者 [{}] Cancel阶段发生异常", tccParticipant.getParticipantId(), e);
+                failureReasons.add(reason);
                 allCancelled = false;
+                failureCount++;
             }
         }
         
-        context.setStatus(allCancelled ? TransactionStatus.CANCELLED : TransactionStatus.CANCEL_FAILED);
+        TransactionStatus finalStatus = allCancelled ? TransactionStatus.CANCELLED : TransactionStatus.CANCEL_FAILED;
+        context.setStatus(finalStatus);
+        
+        // 记录统计信息和失败原因
+        if (failureCount > 0) {
+            context.setAttribute("cancelFailures", failureCount);
+            context.setAttribute("cancelFailureReasons", String.join("; ", failureReasons));
+            logger.error("事务 [{}] 有 {} 个参与者Cancel失败，可能需要手工干预", 
+                    context.getTransactionId(), failureCount);
+        }
+        context.setAttribute("cancelSuccessCount", successCount);
+        
+        logger.info("Cancel阶段完成 [{}]: {}, 成功参与者: {}/{}", 
+                context.getTransactionId(), finalStatus, successCount, context.getParticipants().size());
+        
+        if (!failureReasons.isEmpty()) {
+            logger.warn("Cancel阶段失败原因 [{}]: {}", 
+                    context.getTransactionId(), String.join("; ", failureReasons));
+        }
+        
         return allCancelled;
     }
 }

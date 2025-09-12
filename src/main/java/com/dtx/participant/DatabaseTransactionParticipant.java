@@ -76,8 +76,18 @@ public class DatabaseTransactionParticipant implements TransactionParticipant {
     
     @Override
     public boolean prepare(TransactionContext context) {
+        if (context == null) {
+            logger.error("事务上下文不能为空");
+            return false;
+        }
+        
         String txId = context.getTransactionId();
         logger.debug("准备事务参与者 [{}] 事务 [{}]", participantId, txId);
+        
+        if (txId == null || txId.trim().isEmpty()) {
+            logger.error("事务ID不能为空 [{}]", participantId);
+            return false;
+        }
         
         try {
             Connection conn = getOrCreateConnection(txId);
@@ -86,22 +96,38 @@ public class DatabaseTransactionParticipant implements TransactionParticipant {
             // 这里可以执行一些验证逻辑，比如检查数据完整性
             if (!validateTransactionData(conn, context)) {
                 logger.warn("事务数据验证失败 [{}] 参与者 [{}]", txId, participantId);
+                context.setAttribute("prepareFailureReason", "数据验证失败");
+                cleanup(txId);
                 return false;
             }
             
             // 创建保存点
             if (databaseAdapter.supportsSavepoints()) {
-                Savepoint savepoint = conn.setSavepoint("tx_" + txId);
-                savepoints.put(txId, savepoint);
-                logger.debug("创建保存点 [{}] 参与者 [{}]", txId, participantId);
+                try {
+                    Savepoint savepoint = conn.setSavepoint("tx_" + txId);
+                    savepoints.put(txId, savepoint);
+                    logger.debug("创建保存点 [{}] 参与者 [{}]", txId, participantId);
+                } catch (SQLException e) {
+                    logger.warn("创建保存点失败 [{}] 参与者 [{}]: {}", txId, participantId, e.getMessage());
+                    // 保存点创建失败不影响事务，继续执行
+                }
             }
+            
+            // 记录准备成功状态
+            context.setAttribute("participant_" + participantId + "_prepared", true);
             
             logger.debug("事务参与者准备成功 [{}] 参与者 [{}]", txId, participantId);
             return true;
             
         } catch (SQLException e) {
-            logger.error("事务参与者准备失败 [{}] 参与者 [{}]", txId, participantId, e);
+            logger.error("事务参与者准备失败 [{}] 参与者 [{}]: {}", txId, participantId, e.getMessage(), e);
+            context.setAttribute("prepareFailureReason", "SQL异常: " + e.getMessage());
             // 清理资源
+            cleanup(txId);
+            return false;
+        } catch (Exception e) {
+            logger.error("事务参与者准备发生未知异常 [{}] 参与者 [{}]: {}", txId, participantId, e.getMessage(), e);
+            context.setAttribute("prepareFailureReason", "未知异常: " + e.getMessage());
             cleanup(txId);
             return false;
         }
@@ -109,24 +135,49 @@ public class DatabaseTransactionParticipant implements TransactionParticipant {
     
     @Override
     public boolean commit(TransactionContext context) {
+        if (context == null) {
+            logger.error("事务上下文不能为空");
+            return false;
+        }
+        
         String txId = context.getTransactionId();
         logger.debug("提交事务参与者 [{}] 事务 [{}]", participantId, txId);
+        
+        if (txId == null || txId.trim().isEmpty()) {
+            logger.error("事务ID不能为空 [{}]", participantId);
+            return false;
+        }
         
         try {
             Connection conn = transactionConnections.get(txId);
             if (conn == null) {
-                logger.warn("未找到事务连接 [{}] 参与者 [{}]", txId, participantId);
-                return true; // 可能已经提交过了
+                logger.warn("未找到事务连接 [{}] 参与者 [{}]，可能已经提交过了", txId, participantId);
+                // 检查是否已经标记为已提交
+                Boolean alreadyCommitted = (Boolean) context.getAttribute("participant_" + participantId + "_committed");
+                return alreadyCommitted != null ? alreadyCommitted : true;
+            }
+            
+            if (conn.isClosed()) {
+                logger.warn("事务连接已关闭 [{}] 参与者 [{}]", txId, participantId);
+                return false;
             }
             
             // 提交事务
             conn.commit();
-            logger.debug("事务参与者提交成功 [{}] 参与者 [{}]", txId, participantId);
             
+            // 记录提交成功状态
+            context.setAttribute("participant_" + participantId + "_committed", true);
+            
+            logger.debug("事务参与者提交成功 [{}] 参与者 [{}]", txId, participantId);
             return true;
             
         } catch (SQLException e) {
-            logger.error("事务参与者提交失败 [{}] 参与者 [{}]", txId, participantId, e);
+            logger.error("事务参与者提交失败 [{}] 参与者 [{}]: {}", txId, participantId, e.getMessage(), e);
+            context.setAttribute("commitFailureReason_" + participantId, "SQL异常: " + e.getMessage());
+            return false;
+        } catch (Exception e) {
+            logger.error("事务参与者提交发生未知异常 [{}] 参与者 [{}]: {}", txId, participantId, e.getMessage(), e);
+            context.setAttribute("commitFailureReason_" + participantId, "未知异常: " + e.getMessage());
             return false;
         } finally {
             // 清理资源
@@ -136,32 +187,63 @@ public class DatabaseTransactionParticipant implements TransactionParticipant {
     
     @Override
     public boolean rollback(TransactionContext context) {
+        if (context == null) {
+            logger.error("事务上下文不能为空");
+            return false;
+        }
+        
         String txId = context.getTransactionId();
         logger.debug("回滚事务参与者 [{}] 事务 [{}]", participantId, txId);
+        
+        if (txId == null || txId.trim().isEmpty()) {
+            logger.error("事务ID不能为空 [{}]", participantId);
+            return false;
+        }
         
         try {
             Connection conn = transactionConnections.get(txId);
             if (conn == null) {
-                logger.warn("未找到事务连接 [{}] 参与者 [{}]", txId, participantId);
-                return true; // 可能已经回滚过了
+                logger.warn("未找到事务连接 [{}] 参与者 [{}]，可能已经回滚过了", txId, participantId);
+                // 检查是否已经标记为已回滚
+                Boolean alreadyRolledBack = (Boolean) context.getAttribute("participant_" + participantId + "_rolledBack");
+                return alreadyRolledBack != null ? alreadyRolledBack : true;
+            }
+            
+            if (conn.isClosed()) {
+                logger.warn("事务连接已关闭 [{}] 参与者 [{}]", txId, participantId);
+                // 连接已关闭，认为回滚成功
+                return true;
             }
             
             // 检查是否有保存点
             Savepoint savepoint = savepoints.get(txId);
             if (savepoint != null) {
-                // 回滚到保存点
-                conn.rollback(savepoint);
-                logger.debug("回滚到保存点 [{}] 参与者 [{}]", txId, participantId);
+                try {
+                    // 回滚到保存点
+                    conn.rollback(savepoint);
+                    logger.debug("回滚到保存点 [{}] 参与者 [{}]", txId, participantId);
+                } catch (SQLException e) {
+                    logger.warn("回滚到保存点失败，执行完整回滚 [{}] 参与者 [{}]: {}", txId, participantId, e.getMessage());
+                    conn.rollback();
+                }
             } else {
                 // 全部回滚
                 conn.rollback();
                 logger.debug("全部回滚 [{}] 参与者 [{}]", txId, participantId);
             }
             
+            // 记录回滚成功状态
+            context.setAttribute("participant_" + participantId + "_rolledBack", true);
+            
             return true;
             
         } catch (SQLException e) {
-            logger.error("事务参与者回滚失败 [{}] 参与者 [{}]", txId, participantId, e);
+            logger.error("事务参与者回滚失败 [{}] 参与者 [{}]: {}", txId, participantId, e.getMessage(), e);
+            context.setAttribute("rollbackFailureReason_" + participantId, "SQL异常: " + e.getMessage());
+            return false;
+        } catch (Exception e) {
+            logger.error("事务参与者回滚发生未知异常 [{}] 参与者 [{}]: {}", txId, participantId, e.getMessage(), e);
+            context.setAttribute("rollbackFailureReason_" + participantId, "未知异常: " + e.getMessage());
             return false;
         } finally {
             // 清理资源

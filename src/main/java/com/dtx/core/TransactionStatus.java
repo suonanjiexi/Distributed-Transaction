@@ -14,6 +14,11 @@ public enum TransactionStatus {
     INIT,
     
     /**
+     * 事务活跃状态（正在执行中）
+     */
+    ACTIVE,
+    
+    /**
      * 事务已提交
      */
     COMMITTED,

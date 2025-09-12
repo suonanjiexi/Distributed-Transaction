@@ -127,10 +127,16 @@ public class DefaultTransactionManager implements TransactionManager {
             throw new TransactionException("事务协议不能为空");
         }
         
+        if (timeout <= 0) {
+            throw new TransactionException("超时时间必须大于0: " + timeout);
+        }
+        
         // 检查当前线程是否已有事务
         String currentTxId = currentTransactionId.get();
         if (currentTxId != null) {
-            throw new TransactionException("当前线程已存在事务: " + currentTxId);
+            logger.warn("当前线程已存在事务: {}, 新事务协议: {}", currentTxId, protocol);
+            throw new TransactionException("当前线程已存在事务: " + currentTxId + 
+                    ", 请先提交或回滚现有事务");
         }
         
         // 创建事务上下文
@@ -140,7 +146,8 @@ public class DefaultTransactionManager implements TransactionManager {
         // 获取协调器
         TransactionCoordinator coordinator = getCoordinator(protocol);
         if (coordinator == null) {
-            throw new TransactionException("不支持的事务协议: " + protocol);
+            throw new TransactionException("不支持的事务协议: " + protocol + 
+                    ", 支持的协议: " + coordinators.keySet());
         }
         
         try {
@@ -152,7 +159,9 @@ public class DefaultTransactionManager implements TransactionManager {
             currentTransactionId.set(txId);
             
             // 记录事务日志
-            logManager.logTransactionBegin(context);
+            if (logManager != null) {
+                logManager.logTransactionBegin(context);
+            }
             
             logger.info("事务已开始 [{}] 协议: {}, 超时: {}ms", txId, protocol, timeout);
             
@@ -160,6 +169,7 @@ public class DefaultTransactionManager implements TransactionManager {
         } catch (Exception e) {
             // 清理资源
             cleanup(txId);
+            logger.error("开始事务失败 [{}] 协议: {}", txId, protocol, e);
             throw new TransactionException("开始事务失败: " + e.getMessage(), e);
         }
     }
@@ -173,7 +183,7 @@ public class DefaultTransactionManager implements TransactionManager {
         String txId = context.getTransactionId();
         TransactionProtocol protocol = context.getProtocol();
         
-        logger.info("提交事务 [{}] 协议: {}", txId, protocol);
+        logger.info("提交事务 [{}] 协议: {}, 状态: {}", txId, protocol, context.getStatus());
         
         try {
             // 检查事务状态
@@ -183,14 +193,17 @@ public class DefaultTransactionManager implements TransactionManager {
             }
             
             if (context.getStatus() == TransactionStatus.ROLLED_BACK) {
-                throw new TransactionException("事务已回滚，无法提交: " + txId);
+                throw new TransactionException("事务已回滚，无法提交: " + txId + 
+                        ", 状态: " + context.getStatus());
             }
             
             // 检查超时
             if (context.isTimeout()) {
-                logger.warn("事务超时，执行回滚: {}", txId);
+                logger.warn("事务超时，执行回滚: {} (已执行: {}ms, 超时: {}ms)", 
+                        txId, context.getElapsedTime(), context.getTimeout());
                 rollback(context);
-                throw new TransactionException("事务超时: " + txId);
+                throw new TransactionException("事务超时: " + txId + 
+                        ", 已执行: " + context.getElapsedTime() + "ms");
             }
             
             // 获取对应的协调器
@@ -199,21 +212,34 @@ public class DefaultTransactionManager implements TransactionManager {
                 throw new TransactionException("不支持的事务协议: " + protocol);
             }
             
+            // 检查是否有参与者
+            if (context.getParticipants().isEmpty()) {
+                logger.info("事务无参与者，直接提交: {}", txId);
+                context.setStatus(TransactionStatus.COMMITTED);
+                if (logManager != null) {
+                    logManager.logTransactionCommit(context);
+                }
+                return;
+            }
+            
             // 提交事务
             boolean result = coordinator.commit(context);
             
             if (result) {
                 // 记录提交日志
-                logManager.logTransactionCommit(context);
-                logger.info("事务提交成功 [{}]", txId);
+                if (logManager != null) {
+                    logManager.logTransactionCommit(context);
+                }
+                logger.info("事务提交成功 [{}], 耗时: {}ms", txId, context.getElapsedTime());
             } else {
                 logger.warn("事务提交失败 [{}]", txId);
-                throw new TransactionException("事务提交失败");
+                throw new TransactionException("事务提交失败: " + txId);
             }
         } catch (TransactionException e) {
             throw e;
         } catch (Exception e) {
             logger.error("提交事务时发生异常 [{}]", txId, e);
+            context.setStatus(TransactionStatus.COMMIT_FAILED);
             throw new TransactionException("提交事务失败: " + e.getMessage(), e);
         } finally {
             // 清理事务上下文

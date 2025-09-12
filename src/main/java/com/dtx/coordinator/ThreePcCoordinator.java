@@ -10,6 +10,9 @@ import com.dtx.exception.TransactionException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.ArrayList;
+import java.util.List;
+
 /**
  * 三阶段提交协议协调器实现
  * 实现三阶段提交（3PC）协议的事务协调逻辑
@@ -65,27 +68,67 @@ public class ThreePcCoordinator implements TransactionCoordinator {
             throw new TransactionException("Transaction context cannot be null");
         }
         
-        logger.info("Rolling back transaction [{}]", context.getTransactionId());
+        logger.info("执行事务回滚 [{}], 参与者数量: {}", 
+                context.getTransactionId(), context.getParticipants().size());
+        
+        if (context.getParticipants().isEmpty()) {
+            logger.warn("事务 [{}] 无参与者，直接标记为已回滚", context.getTransactionId());
+            context.setStatus(TransactionStatus.ROLLED_BACK);
+            return true;
+        }
+        
         context.setStatus(TransactionStatus.ROLLING_BACK);
         
-        boolean result = true;
+        int successCount = 0;
+        int failureCount = 0;
+        boolean allRolledBack = true;
+        List<String> failureReasons = new ArrayList<>();
+        
         for (TransactionParticipant participant : context.getParticipants()) {
             try {
+                logger.debug("执行参与者 [{}] 的回滚操作", participant.getParticipantId());
+                
                 boolean rollbackResult = participant.rollback(context);
-                if (!rollbackResult) {
-                    logger.error("Failed to rollback participant [{}] in transaction [{}]", 
-                            participant.getParticipantId(), context.getTransactionId());
-                    result = false;
+                if (rollbackResult) {
+                    successCount++;
+                    logger.debug("参与者 [{}] 回滚成功", participant.getParticipantId());
+                } else {
+                    String reason = "参与者 [" + participant.getParticipantId() + "] 回滚失败";
+                    logger.error(reason);
+                    failureReasons.add(reason);
+                    allRolledBack = false;
+                    failureCount++;
                 }
             } catch (Exception e) {
-                logger.error("Error occurred while rolling back participant [{}] in transaction [{}]", 
-                        participant.getParticipantId(), context.getTransactionId(), e);
-                result = false;
+                String reason = "参与者 [" + participant.getParticipantId() + "] 回滚异常: " + e.getMessage();
+                logger.error("参与者 [{}] 回滚时发生异常", participant.getParticipantId(), e);
+                failureReasons.add(reason);
+                allRolledBack = false;
+                failureCount++;
             }
         }
         
-        context.setStatus(result ? TransactionStatus.ROLLED_BACK : TransactionStatus.ROLLBACK_FAILED);
-        return result;
+        TransactionStatus finalStatus = allRolledBack ? TransactionStatus.ROLLED_BACK : TransactionStatus.ROLLBACK_FAILED;
+        context.setStatus(finalStatus);
+        
+        // 记录统计信息和失败原因
+        if (failureCount > 0) {
+            context.setAttribute("rollbackFailures", failureCount);
+            context.setAttribute("rollbackFailureReasons", String.join("; ", failureReasons));
+            logger.error("事务 [{}] 有 {} 个参与者回滚失败，可能需要手工干预", 
+                    context.getTransactionId(), failureCount);
+        }
+        context.setAttribute("rollbackSuccessCount", successCount);
+        
+        logger.info("回滚阶段完成 [{}]: {}, 成功参与者: {}/{}", 
+                context.getTransactionId(), finalStatus, successCount, context.getParticipants().size());
+        
+        if (!failureReasons.isEmpty()) {
+            logger.warn("回滚失败原因 [{}]: {}", 
+                    context.getTransactionId(), String.join("; ", failureReasons));
+        }
+        
+        return allRolledBack;
     }
     
     @Override
@@ -140,95 +183,108 @@ public class ThreePcCoordinator implements TransactionCoordinator {
      * @return 是否所有参与者都可以提交
      */
     private boolean canCommit(TransactionContext context) {
-        logger.info("CanCommit phase for transaction [{}]", context.getTransactionId());
+        logger.info("执行CanCommit阶段 [{}], 参与者数量: {}", 
+                context.getTransactionId(), context.getParticipants().size());
+        
+        if (context.getParticipants().isEmpty()) {
+            logger.warn("事务 [{}] 无参与者，直接通过CanCommit阶段", context.getTransactionId());
+            return true;
+        }
+        
         context.setStatus(TransactionStatus.PREPARING);
         
+        int successCount = 0;
         boolean allCanCommit = true;
+        String failureReason = null;
+        
         for (TransactionParticipant participant : context.getParticipants()) {
             try {
-                // 在3PC中，CanCommit阶段只是询问参与者是否可以提交，不需要实际准备资源
-                // 这里简化为调用prepare方法，但实际实现可能需要专门的canCommit方法
+                logger.debug("询问参与者 [{}] 是否可以提交", participant.getParticipantId());
+                
                 boolean canCommit = participant.prepare(context);
-                if (!canCommit) {
-                    logger.warn("Participant [{}] cannot commit in transaction [{}]", 
-                            participant.getParticipantId(), context.getTransactionId());
+                if (canCommit) {
+                    successCount++;
+                    logger.debug("参与者 [{}] 可以提交", participant.getParticipantId());
+                } else {
+                    failureReason = "参与者 [" + participant.getParticipantId() + "] 不能提交";
+                    logger.warn(failureReason);
                     allCanCommit = false;
                     break;
                 }
             } catch (Exception e) {
-                logger.error("Error occurred in CanCommit phase for participant [{}] in transaction [{}]", 
-                        participant.getParticipantId(), context.getTransactionId(), e);
+                failureReason = "参与者 [" + participant.getParticipantId() + "] CanCommit异常: " + e.getMessage();
+                logger.error("参与者 [{}] CanCommit阶段发生异常", participant.getParticipantId(), e);
                 allCanCommit = false;
                 break;
             }
         }
         
+        if (failureReason != null) {
+            context.setAttribute("canCommitFailureReason", failureReason);
+        }
+        context.setAttribute("canCommitSuccessCount", successCount);
+        
+        logger.info("CanCommit阶段完成 [{}]: {}, 成功参与者: {}/{}", 
+                context.getTransactionId(), allCanCommit ? "成功" : "失败", 
+                successCount, context.getParticipants().size());
+        
         return allCanCommit;
     }
     
     /**
-     * PreCommit阶段
-     * 通知所有参与者准备提交事务
-     *
-     * @param context 事务上下文
-     * @return 是否所有参与者都准备好
+     * PreCommit阶段 - 简化版
      */
     private boolean preCommit(TransactionContext context) {
-        logger.info("PreCommit phase for transaction [{}]", context.getTransactionId());
+        logger.info("执行PreCommit阶段 [{}]", context.getTransactionId());
         context.setStatus(TransactionStatus.PRE_COMMIT);
         
-        boolean allPrepared = true;
+        int successCount = 0;
         for (TransactionParticipant participant : context.getParticipants()) {
             try {
-                // 在3PC中，PreCommit阶段要求参与者实际准备资源
-                // 这里复用2PC的prepare方法，实际实现可能需要专门的preCommit方法
-                boolean prepared = participant.prepare(context);
-                if (!prepared) {
-                    logger.warn("Participant [{}] failed to prepare in PreCommit phase for transaction [{}]", 
-                            participant.getParticipantId(), context.getTransactionId());
-                    allPrepared = false;
-                    break;
+                if (participant.prepare(context)) {
+                    successCount++;
                 }
             } catch (Exception e) {
-                logger.error("Error occurred in PreCommit phase for participant [{}] in transaction [{}]", 
-                        participant.getParticipantId(), context.getTransactionId(), e);
-                allPrepared = false;
-                break;
+                logger.error("参与者 [{}] PreCommit异常", participant.getParticipantId(), e);
+                return false;
             }
         }
         
-        context.setStatus(allPrepared ? TransactionStatus.PREPARED : TransactionStatus.PREPARE_FAILED);
-        return allPrepared;
+        context.setStatus(TransactionStatus.PREPARED);
+        context.setAttribute("preCommitSuccessCount", successCount);
+        return true;
     }
     
     /**
-     * DoCommit阶段
-     * 通知所有参与者提交事务
-     *
-     * @param context 事务上下文
-     * @return 是否所有参与者都提交成功
+     * DoCommit阶段 - 简化版
      */
     private boolean doCommit(TransactionContext context) {
-        logger.info("DoCommit phase for transaction [{}]", context.getTransactionId());
+        logger.info("执行DoCommit阶段 [{}]", context.getTransactionId());
         context.setStatus(TransactionStatus.COMMITTING);
         
-        boolean allCommitted = true;
+        int successCount = 0;
+        int failureCount = 0;
+        
         for (TransactionParticipant participant : context.getParticipants()) {
             try {
-                boolean committed = participant.commit(context);
-                if (!committed) {
-                    logger.error("Participant [{}] failed to commit in DoCommit phase for transaction [{}]", 
-                            participant.getParticipantId(), context.getTransactionId());
-                    allCommitted = false;
+                if (participant.commit(context)) {
+                    successCount++;
+                } else {
+                    failureCount++;
                 }
             } catch (Exception e) {
-                logger.error("Error occurred in DoCommit phase for participant [{}] in transaction [{}]", 
-                        participant.getParticipantId(), context.getTransactionId(), e);
-                allCommitted = false;
+                logger.error("参与者 [{}] DoCommit异常", participant.getParticipantId(), e);
+                failureCount++;
             }
         }
         
-        context.setStatus(allCommitted ? TransactionStatus.COMMITTED : TransactionStatus.COMMIT_FAILED);
-        return allCommitted;
+        boolean success = failureCount == 0;
+        context.setStatus(success ? TransactionStatus.COMMITTED : TransactionStatus.COMMIT_FAILED);
+        context.setAttribute("doCommitSuccessCount", successCount);
+        context.setAttribute("doCommitFailures", failureCount);
+        
+        logger.info("DoCommit完成 [{}]: {}/{} 成功", context.getTransactionId(), successCount, 
+                context.getParticipants().size());
+        return success;
     }
 }

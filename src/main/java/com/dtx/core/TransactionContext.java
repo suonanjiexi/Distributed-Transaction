@@ -140,7 +140,21 @@ public class TransactionContext implements Serializable {
      * @param status 事务状态
      */
     public void setStatus(TransactionStatus status) {
+        if (status == null) {
+            throw new IllegalArgumentException("事务状态不能为空");
+        }
+        
+        // 检查状态转换的合法性
+        if (this.status != null && this.status.isTerminalState() && !status.isTerminalState()) {
+            throw new IllegalStateException("无法从终态 " + this.status + " 转换到 " + status);
+        }
+        
+        TransactionStatus oldStatus = this.status;
         this.status = status;
+        
+        // 记录状态变更时间
+        setAttribute("statusChangeTime_" + status.name(), System.currentTimeMillis());
+        setAttribute("previousStatus", oldStatus);
     }
 
     /**
@@ -177,9 +191,22 @@ public class TransactionContext implements Serializable {
      * @param resourceUrl   资源URL
      */
     public void addParticipant(String participantId, String resourceUrl) {
+        if (participantId == null || participantId.trim().isEmpty()) {
+            throw new IllegalArgumentException("参与者ID不能为空");
+        }
+        
+        if (resourceUrl == null || resourceUrl.trim().isEmpty()) {
+            throw new IllegalArgumentException("资源URL不能为空");
+        }
+        
         if (participants == null) {
             participants = new HashMap<>();
         }
+        
+        if (participants.containsKey(participantId)) {
+            throw new IllegalArgumentException("参与者ID已存在: " + participantId);
+        }
+        
         participants.put(participantId, resourceUrl);
     }
 
@@ -419,6 +446,50 @@ public class TransactionContext implements Serializable {
         copy.participantList = new CopyOnWriteArrayList<>(this.participantList);
         copy.attributes = new HashMap<>(this.attributes);
         return copy;
+    }
+    
+    /**
+     * 验证事务上下文的有效性
+     *
+     * @throws IllegalStateException 如果上下文无效
+     */
+    public void validate() {
+        if (transactionId == null || transactionId.trim().isEmpty()) {
+            throw new IllegalStateException("事务ID不能为空");
+        }
+        
+        if (protocol == null) {
+            throw new IllegalStateException("事务协议不能为空");
+        }
+        
+        if (status == null) {
+            throw new IllegalStateException("事务状态不能为空");
+        }
+        
+        if (startTime == null) {
+            throw new IllegalStateException("事务开始时间不能为空");
+        }
+        
+        if (timeout <= 0) {
+            throw new IllegalStateException("事务超时时间必须大于0: " + timeout);
+        }
+    }
+    
+    /**
+     * 获取事务的简要信息
+     *
+     * @return 简要信息字符串
+     */
+    public String getSummary() {
+        return String.format("Transaction{id=%s, protocol=%s, status=%s, participants=%d, elapsed=%dms}",
+                transactionId, protocol, status, 
+                participants != null ? participants.size() : 0, 
+                getElapsedTime());
+    }
+    
+    @Override
+    public String toString() {
+        return getSummary();
     }
 
 }

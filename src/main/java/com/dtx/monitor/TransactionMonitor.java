@@ -73,9 +73,9 @@ public class TransactionMonitor {
     private boolean verboseLogging = false;
     
     /**
-     * 私有构造函数
+     * 受保护构造函数，允许子类继承
      */
-    private TransactionMonitor() {
+    protected TransactionMonitor() {
         // 初始化计数器
         for (TransactionProtocol protocol : TransactionProtocol.values()) {
             transactionCountsByProtocol.put(protocol, new LongAdder());
